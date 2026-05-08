@@ -15,6 +15,7 @@
 'use strict';
 
 (function () {
+    const desktopApi = window.desktopAPI || window.electronAPI;
     const { state } = window.VCPDesktop;
 
     // ============================================================
@@ -128,6 +129,67 @@
             <circle cx="34" cy="26" r="3" fill="currentColor" opacity="0.3"/>
             <circle cx="24" cy="34" r="3" fill="currentColor" opacity="0.45"/>
         </svg>`,
+        // 独立 Electron App 图标
+        toolbox: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="24" cy="24" r="18" fill="currentColor" opacity="0.08"/>
+            <circle cx="24" cy="24" r="18" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <path d="M35 13c-2.8-2.8-7.2-2.8-10 0l2 2a2 2 0 010 2.8l-1.5 1.5M13 35c2.8 2.8 7.2 2.8 10 0l-2-2a2 2 0 010-2.8l1.5-1.5" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
+            <path d="M28.5 19.5L19.5 28.5" stroke="currentColor" stroke-width="6" stroke-linecap="round"/>
+        </svg>`,
+        database: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <ellipse cx="24" cy="12" rx="16" ry="6" fill="currentColor" opacity="0.12"/>
+            <ellipse cx="24" cy="12" rx="16" ry="6" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <path d="M8 12v24c0 3.3 7.2 6 16 6s16-2.7 16-6V12" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <ellipse cx="24" cy="24" rx="16" ry="6" stroke="currentColor" stroke-width="1.5" fill="none" opacity="0.3"/>
+            <ellipse cx="24" cy="36" rx="16" ry="6" stroke="currentColor" stroke-width="1.5" fill="none" opacity="0.3"/>
+            <circle cx="16" cy="24" r="1.5" fill="currentColor" opacity="0.5"/>
+            <circle cx="24" cy="24" r="1.5" fill="currentColor" opacity="0.5"/>
+            <circle cx="32" cy="24" r="1.5" fill="currentColor" opacity="0.5"/>
+        </svg>`,
+        // Windows 系统工具图标
+        displaySettings: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="4" y="4" width="40" height="28" rx="4" fill="currentColor" opacity="0.1"/>
+            <rect x="4" y="4" width="40" height="28" rx="4" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <line x1="18" y1="32" x2="18" y2="40" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="30" y1="32" x2="30" y2="40" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="12" y1="40" x2="36" y2="40" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <circle cx="24" cy="18" r="6" stroke="currentColor" stroke-width="2" fill="none" opacity="0.6"/>
+            <path d="M24 12v-2M24 26v-2M18 18h-2M32 18h-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity="0.4"/>
+        </svg>`,
+        winSettings: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <circle cx="24" cy="24" r="18" fill="currentColor" opacity="0.08"/>
+            <circle cx="24" cy="24" r="18" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <circle cx="24" cy="24" r="7" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <path d="M24 4v6M24 38v6M4 24h6M38 24h6" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <path d="M10 10l4.2 4.2M33.8 33.8l4.2 4.2M10 38l4.2-4.2M33.8 14.2L38 10" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+        </svg>`,
+        controlPanel: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="4" y="4" width="40" height="40" rx="6" fill="currentColor" opacity="0.08"/>
+            <rect x="4" y="4" width="40" height="40" rx="6" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <line x1="12" y1="16" x2="36" y2="16" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.3"/>
+            <line x1="12" y1="24" x2="36" y2="24" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.3"/>
+            <line x1="12" y1="32" x2="36" y2="32" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.3"/>
+            <circle cx="20" cy="16" r="3" fill="currentColor"/>
+            <circle cx="30" cy="24" r="3" fill="currentColor"/>
+            <circle cx="16" cy="32" r="3" fill="currentColor"/>
+        </svg>`,
+        recycleBin: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M12 16h24l-2 26H14L12 16z" fill="currentColor" opacity="0.1"/>
+            <path d="M12 16h24l-2 26H14L12 16z" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <line x1="8" y1="12" x2="40" y2="12" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <path d="M18 12V8h12v4" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+            <line x1="20" y1="20" x2="20" y2="36" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+            <line x1="28" y1="20" x2="28" y2="36" stroke="currentColor" stroke-width="2" stroke-linecap="round" opacity="0.5"/>
+        </svg>`,
+        myComputer: `<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="6" y="6" width="36" height="24" rx="4" fill="currentColor" opacity="0.1"/>
+            <rect x="6" y="6" width="36" height="24" rx="4" stroke="currentColor" stroke-width="2.5" fill="none"/>
+            <line x1="18" y1="30" x2="18" y2="36" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="30" y1="30" x2="30" y2="36" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <line x1="14" y1="36" x2="34" y2="36" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+            <rect x="10" y="10" width="28" height="16" rx="2" fill="currentColor" opacity="0.15"/>
+            <path d="M14 40h20" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+        </svg>`,
     };
 
     /**
@@ -146,7 +208,7 @@
     const VCHAT_APPS = [
         {
             id: 'vchat-app-main',
-            name: 'VChat 主界面',
+            name: 'VChat',
             icon: `${ICON_BASE}/vchat_main.png`,
             animatedIcon: null,
             svgIcon: SVG_ICONS.chat,
@@ -157,8 +219,8 @@
         {
             id: 'vchat-app-notes',
             name: '用户笔记中心',
-            icon: null,
-            animatedIcon: `${ICON_BASE}/人类笔记.gif`,
+            icon: `${ICON_BASE}/人类笔记.png`,
+            animatedIcon: null,
             svgIcon: SVG_ICONS.notes,
             emoji: '📝',
             description: '打开用户笔记管理窗口',
@@ -167,8 +229,8 @@
         {
             id: 'vchat-app-memo',
             name: 'AI记忆中心',
-            icon: null,
-            animatedIcon: `${ICON_BASE}/AI记忆.gif`,
+            icon: `${ICON_BASE}/AI记忆.png`,
+            animatedIcon: null,
             svgIcon: SVG_ICONS.memo,
             emoji: '🧠',
             description: '打开 AI 记忆图谱 & 备忘录',
@@ -177,8 +239,8 @@
         {
             id: 'vchat-app-forum',
             name: '论坛模块',
-            icon: null,
-            animatedIcon: `${ICON_BASE}/论坛.gif`,
+            icon: `${ICON_BASE}/论坛.png`,
+            animatedIcon: null,
             svgIcon: SVG_ICONS.forum,
             emoji: '🏛️',
             description: '打开 VCP 论坛讨论区',
@@ -186,9 +248,9 @@
         },
         {
             id: 'vchat-app-rag-observer',
-            name: 'RAG 信息流监听',
-            icon: null,
-            animatedIcon: `${ICON_BASE}/信息流.gif`,
+            name: 'RAG监听',
+            icon: `${ICON_BASE}/信息流.png`,
+            animatedIcon: null,
             svgIcon: SVG_ICONS.rag,
             emoji: '📡',
             description: '打开 VCP RAG 信息流监听器',
@@ -206,7 +268,7 @@
         },
         {
             id: 'vchat-app-canvas',
-            name: 'Canvas 协同',
+            name: 'Canvas',
             icon: `${ICON_BASE}/协同.png`,
             animatedIcon: null,
             svgIcon: SVG_ICONS.canvas,
@@ -237,12 +299,90 @@
         {
             id: 'vchat-app-themes',
             name: '主题商店',
-            icon: null,
-            animatedIcon: `${ICON_BASE}/主题.gif`,
+            icon: `${ICON_BASE}/主题.png`,
+            animatedIcon: null,
             svgIcon: SVG_ICONS.themes,
             emoji: '🎭',
             description: '打开主题定制与管理',
             appAction: 'open-themes-window',
+        },
+        {
+            id: 'vchat-app-toolbox',
+            name: '工具',
+            icon: `${ICON_BASE}/工具箱.png`,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.toolbox,
+            emoji: '🧰',
+            description: '高级插件管理和调度器（独立应用）',
+            appAction: 'launch-human-toolbox',
+        },
+        {
+            id: 'vchat-app-dbmanager',
+            name: 'Vchat数据',
+            icon: `${ICON_BASE}/数据库.png`,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.database,
+            emoji: '🗄️',
+            description: '数据库高级管理器（独立应用）',
+            appAction: 'launch-vchat-manager',
+        },
+    ];
+
+    /**
+     * Windows 系统工具 — 作为 vchat-app 类型注入 Dock，
+     * 使用 appAction: 'open-system-tool:命令' 格式，
+     * 由主进程统一处理。
+     */
+    const SYSTEM_TOOLS = [
+        {
+            id: 'sys-tool-display-settings',
+            name: '显示设置',
+            icon: null,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.displaySettings,
+            emoji: '🖥️',
+            description: '打开 Windows 显示设置',
+            appAction: 'open-system-tool:ms-settings:display',
+        },
+        {
+            id: 'sys-tool-win-settings',
+            name: 'Windows 设置',
+            icon: null,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.winSettings,
+            emoji: '⚙️',
+            description: '打开 Windows 系统设置',
+            appAction: 'open-system-tool:ms-settings:',
+        },
+        {
+            id: 'sys-tool-control-panel',
+            name: '控制面板',
+            icon: null,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.controlPanel,
+            emoji: '🎛️',
+            description: '打开 Windows 控制面板',
+            appAction: 'open-system-tool:control',
+        },
+        {
+            id: 'sys-tool-recycle-bin',
+            name: '回收站',
+            icon: null,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.recycleBin,
+            emoji: '🗑️',
+            description: '打开 Windows 回收站',
+            appAction: 'open-system-tool:shell:RecycleBinFolder',
+        },
+        {
+            id: 'sys-tool-my-computer',
+            name: '我的电脑',
+            icon: null,
+            animatedIcon: null,
+            svgIcon: SVG_ICONS.myComputer,
+            emoji: '💻',
+            description: '打开此电脑（资源管理器）',
+            appAction: 'open-system-tool:shell:MyComputerFolder',
         },
     ];
 
@@ -268,8 +408,8 @@
         }
 
         try {
-            if (window.electronAPI?.desktopLaunchVchatApp) {
-                const result = await window.electronAPI.desktopLaunchVchatApp(appDef.appAction);
+            if (desktopApi?.desktopLaunchVchatApp) {
+                const result = await desktopApi.desktopLaunchVchatApp(appDef.appAction);
                 if (result?.success) {
                     console.log(`[VChatApps] Successfully launched: ${appDef.name}`);
                     if (window.VCPDesktop.status) {
@@ -312,7 +452,10 @@
         let injectedCount = 0;
         let updatedCount = 0;
 
-        for (const appDef of VCHAT_APPS) {
+        // 合并 VChat 应用和系统工具
+        const allApps = [...VCHAT_APPS, ...SYSTEM_TOOLS];
+
+        for (const appDef of allApps) {
             const existing = state.dock.items.find(item => item.id === appDef.id);
             if (existing) {
                 // 已存在：同步更新属性（名称/描述/图标等可能在代码中修改过）
@@ -322,7 +465,8 @@
                 if (existing.description !== appDef.description) { existing.description = appDef.description; changed = true; }
                 if (existing.appAction !== appDef.appAction) { existing.appAction = appDef.appAction; changed = true; }
                 // 图标仅在用户未自定义时同步（如果是 data: URL 则说明用户自定义了）
-                if (existing.icon && !existing.icon.startsWith('data:') && existing.icon !== appDef.icon) {
+                const hasCustomIcon = typeof existing.icon === 'string' && existing.icon.startsWith('data:');
+                if (!hasCustomIcon && existing.icon !== appDef.icon) {
                     existing.icon = appDef.icon;
                     changed = true;
                 }
@@ -395,6 +539,7 @@
         inject: injectVchatAppsToDock,
         findByAction: findAppByAction,
         VCHAT_APPS,
+        SYSTEM_TOOLS,
     };
 
 })();

@@ -108,6 +108,7 @@ document.addEventListener('DOMContentLoaded', () => {
         webdavDialogStatus: document.getElementById('webdav-dialog-status'),
         addWebDavBtn: document.getElementById('add-webdav-btn'),
         semanticSearchBtn: document.getElementById('semantic-search-btn'),
+        api: window.utilityAPI || window.electronAPI,
 
         // --- State Variables ---
         playlist: [],
@@ -195,6 +196,8 @@ document.addEventListener('DOMContentLoaded', () => {
         shuffleQueue: [],
         lastShuffleList: null,
         wnpAdapter: null,
+        _gaplessJustSwitched: false,
+        _gaplessSwitchTimer: null,
         dragInProgress: false,
         isChangingState: false,
         lastCommandTime: 0,
@@ -235,17 +238,48 @@ document.addEventListener('DOMContentLoaded', () => {
         app.phantomAudio.src = app.createSilentAudio();
         app.wnpAdapter = new WebNowPlayingAdapter(app);
 
-        if (window.electron) {
-            const savedPlaylist = await window.electron.invoke('get-music-playlist');
+        if (app.api?.getMusicPlaylist) {
+            const savedPlaylist = await app.api.getMusicPlaylist();
             if (savedPlaylist && savedPlaylist.length > 0) {
                 app.playlist = savedPlaylist;
                 app.renderPlaylist();
+            }
+
+            // 检查是否有待播放的曲目（AI 点歌触发的新窗口）
+            const pendingTrack = await app.api.getMusicPendingTrack();
+            if (pendingTrack && pendingTrack.path) {
+                console.log('[Music] Found pending track from main process:', pendingTrack.title);
+                // 在播放列表中查找匹配的曲目
+                const normalizedPendingPath = app.normalizePathForCompare(pendingTrack.path);
+                let pendingIndex = app.playlist.findIndex(t =>
+                    app.normalizePathForCompare(t.path) === normalizedPendingPath
+                );
+                // 如果路径匹配失败，尝试标题模糊匹配
+                if (pendingIndex === -1 && pendingTrack.title) {
+                    pendingIndex = app.playlist.findIndex(t =>
+                        (t.title || '').toLowerCase().includes(pendingTrack.title.toLowerCase()) ||
+                        (pendingTrack.title.toLowerCase().includes((t.title || '').toLowerCase()) && (t.title || '').length > 2)
+                    );
+                }
+                if (pendingIndex !== -1) {
+                    console.log('[Music] Loading pending track at index:', pendingIndex);
+                    await app.loadTrack(pendingIndex, true); // 加载并播放
+                } else {
+                    // 播放列表中没找到，追加后播放
+                    app.playlist.push(pendingTrack);
+                    app.renderPlaylist();
+                    await app.loadTrack(app.playlist.length - 1, true);
+                    app.api.saveMusicPlaylist(app.playlist);
+                }
+            } else if (app.playlist.length > 0) {
+                // 没有待播放曲目，按默认行为加载第一首（不自动播放）
                 await app.loadTrack(0, false);
             }
+
             await app.loadCustomPlaylists();
             app.renderSidebarContent('all');
 
-            const initialState = await window.electron.invoke('music-get-state');
+            const initialState = await app.api.getMusicState();
             if (initialState?.state?.volume !== undefined) {
                 app.volumeSlider.value = initialState.state.volume;
                 app.updateVolumeSliderBackground(initialState.state.volume);
@@ -253,6 +287,15 @@ document.addEventListener('DOMContentLoaded', () => {
             syncInitialSettings(initialState);
         }
         app.populateDeviceList(false);
+
+        // Signal that the renderer is ready to handle commands
+        if (app.api?.musicRendererReady) {
+            console.log('[Music] Sending "music-renderer-ready" signal to main process.');
+            app.api.musicRendererReady();
+        }
+        if (app.api?.windowReady) {
+            app.api.windowReady('music');
+        }
         app.createEqBands();
         app.populateEqPresets();
     };
@@ -270,7 +313,7 @@ document.addEventListener('DOMContentLoaded', () => {
         app.volumeSlider.oninput = (e) => {
             const val = parseFloat(e.target.value);
             app.updateVolumeSliderBackground(val);
-            if (window.electron) window.electron.invoke('music-set-volume', val);
+            app.api?.setMusicVolume?.(val);
             if (app.wnpAdapter) app.wnpAdapter.sendUpdate();
             app.saveSettings();
         };
@@ -287,7 +330,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 app.currentTimeEl.textContent = app.formatTime(newTime);
 
                 if (shouldSeek) {
-                    await window.electron.invoke('music-seek', newTime);
+                    await app.api.seekMusic(newTime);
                     if (app.isPlaying) app.startStatePolling();
                 }
             }
@@ -315,9 +358,9 @@ document.addEventListener('DOMContentLoaded', () => {
         };
 
 
-        app.addFolderBtn.onclick = () => window.electron.invoke('music-add-folder');
+        app.addFolderBtn.onclick = () => app.api?.addMusicFolder?.();
         app.shareBtn.onclick = () => {
-            if (app.pendingTrackPath) window.electron.invoke('music-share-track', app.pendingTrackPath);
+            if (app.pendingTrackPath) app.api?.shareMusicTrack?.(app.pendingTrackPath);
         };
 
         app.deviceSelect.onchange = () => app.configureOutput();
@@ -355,7 +398,7 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 app.irLoadBtn.style.display = 'none';
                 try {
-                    const filePath = await window.electron.invoke('music-get-ir-preset-path', val);
+                    const filePath = await app.api.getMusicIrPresetPath(val);
                     if (filePath) app.loadIrFile(filePath);
                     else app.updateIrStatus('预设文件未找到', 'error');
                 } catch (err) {
@@ -367,7 +410,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         app.loadAvailableIrPresets = async () => {
             try {
-                const presets = await window.electron.invoke('music-list-ir-presets');
+                const presets = await app.api.listMusicIrPresets();
                 if (presets && presets.length > 0) {
                     const select = app.irPresetSelect;
                     // 保留第一个和最后一个选项
@@ -392,7 +435,7 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         app.loadAvailableIrPresets();
         app.irLoadBtn.onclick = async () => {
-            const filePath = await window.electron.invoke('select-ir-file');
+            const filePath = await app.api.selectMusicIrFile();
             if (filePath) app.loadIrFile(filePath);
         };
 
@@ -416,8 +459,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 irAutoEqLink.onclick = (e) => {
                     e.preventDefault();
                     console.log('[IR Help] AutoEq link clicked');
-                    if (window.electronAPI && window.electronAPI.sendOpenExternalLink) {
-                        window.electronAPI.sendOpenExternalLink('https://autoeq.app/');
+                    if (app.api?.sendOpenExternalLink) {
+                        app.api.sendOpenExternalLink('https://autoeq.app/');
                     }
                 };
             }
@@ -485,7 +528,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (action === 'play') app.loadTrack(app.contextMenuTrackIndex);
                 else if (action === 'play-next') {
                     const t = app.playlist[app.contextMenuTrackIndex];
-                    if (window.electron) window.electron.invoke('music-queue-next', { path: t.path, username: t.username, password: t.password });
+                    if (app.api?.queueNextMusicTrack) app.api.queueNextMusicTrack({ path: t.path, username: t.username, password: t.password });
                 } else if (action === 'create-playlist-add') {
                     app.showPlaylistDialog((name) => {
                         const id = Date.now().toString(), track = app.playlist[app.contextMenuTrackIndex];
@@ -506,7 +549,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         app.playlist.splice(app.contextMenuTrackIndex, 1);
                         if (app.currentTrackIndex === app.contextMenuTrackIndex) app.nextTrack();
                         else if (app.currentTrackIndex > app.contextMenuTrackIndex) app.currentTrackIndex--;
-                        app.renderPlaylist(); window.electron.invoke('save-music-playlist', app.playlist);
+                        app.renderPlaylist(); app.api?.saveMusicPlaylist?.(app.playlist);
                     }
                 }
                 app.contextMenu.classList.remove('visible');
@@ -540,9 +583,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         };
 
-        app.minimizeBtn.onclick = () => { if (window.electronAPI) window.electronAPI.minimizeWindow(); };
-        app.maximizeBtn.onclick = () => { if (window.electronAPI) window.electronAPI.maximizeWindow(); };
-        app.closeBtn.onclick = () => { if (window.electronAPI) window.electronAPI.closeWindow(); };
+        app.minimizeBtn.onclick = () => { app.api?.minimizeWindow?.(); };
+        app.maximizeBtn.onclick = () => { app.api?.maximizeWindow?.(); };
+        app.closeBtn.onclick = () => { app.api?.closeWindow?.(); };
 
 
         window.addEventListener('resize', () => {
@@ -553,29 +596,102 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const setupElectronHandlers = () => {
-        if (!window.electron) return;
-        window.electron.on('music-scan-start', () => { app.loadingIndicator.style.display = 'flex'; app.scanProgressContainer.style.display = 'none'; });
-        window.electron.on('music-scan-progress', (data) => {
+        if (!app.api?.onMusicScanStart) return;
+        app.api.onMusicScanStart(() => { app.loadingIndicator.style.display = 'flex'; app.scanProgressContainer.style.display = 'none'; });
+        app.api.onMusicScanProgress((data) => {
             app.scanProgressContainer.style.display = 'block';
             const percent = (data.current / data.total) * 100;
             app.scanProgressBar.style.width = `${percent}%`;
             app.scanProgressLabel.textContent = `正在扫描: ${data.current} / ${data.total}`;
         });
-        window.electron.on('music-scan-complete', (newPlaylist) => {
+        app.api.onMusicScanComplete((data) => {
             app.loadingIndicator.style.display = 'none';
-            // Merge new tracks, avoiding duplicates by path
-            const existingPaths = new Set(app.playlist.map(t => t.path));
-            const brandNewTracks = newPlaylist.filter(t => !existingPaths.has(t.path));
-            app.playlist = [...app.playlist, ...brandNewTracks];
+            // data may be { tracks, folderPath } (new format) or plain array (legacy)
+            const newPlaylist = Array.isArray(data) ? data : (data.tracks || []);
+            const folderPath = Array.isArray(data) ? null : (data.folderPath || null);
+
+            // Build a map of newly scanned tracks by path for quick lookup
+            const scannedMap = new Map(newPlaylist.map(t => [t.path, t]));
+            const scannedPaths = new Set(scannedMap.keys());
+
+            // Normalize folder path for prefix matching (ensure trailing separator)
+            const folderPrefix = folderPath ? folderPath.replace(/[\\/]+$/, '') : null;
+
+            const updatedPlaylist = [];
+            const handledPaths = new Set();
+
+            for (const track of app.playlist) {
+                if (scannedPaths.has(track.path)) {
+                    // Track exists in new scan — use updated metadata
+                    updatedPlaylist.push(scannedMap.get(track.path));
+                    handledPaths.add(track.path);
+                } else if (folderPrefix && track.path.startsWith(folderPrefix)) {
+                    // Track belongs to the scanned folder but was NOT found in new scan
+                    // → file was deleted from disk, remove it from playlist
+                    // (skip adding it)
+                } else {
+                    // Track from a different folder/source — keep it
+                    updatedPlaylist.push(track);
+                }
+            }
+
+            // Add brand-new tracks that weren't in the existing playlist
+            for (const track of newPlaylist) {
+                if (!handledPaths.has(track.path)) {
+                    updatedPlaylist.push(track);
+                }
+            }
+
+            app.playlist = updatedPlaylist;
             app.renderPlaylist(); app.renderSidebarContent(app.currentSidebarView);
-            window.electron.invoke('save-music-playlist', app.playlist);
+            app.api.saveMusicPlaylist(app.playlist);
         });
-        window.electron.on('theme-updated', (theme) => app.applyTheme(theme));
-        window.electron.on('music-control', (command) => {
+        if (app.api?.onThemeUpdated) {
+            app.api.onThemeUpdated((theme) => app.applyTheme(theme));
+        }
+        app.api.onMusicControl((command) => {
+            console.log('[Music] Received music-control command:', command);
             if (command === 'play') app.playTrack();
             else if (command === 'pause') app.pauseTrack();
             else if (command === 'next') app.nextTrack();
             else if (command === 'previous') app.prevTrack();
+        });
+
+        // --- 处理从主进程发来的 "点歌" 命令 ---
+        // 当 AI 或分布式服务器点歌时，主进程会发送 music-set-track 通知
+        // 前端在播放列表中查找匹配的曲目，并通过 loadTrack() 统一处理加载+UI更新+播放
+        app.api.onMusicSetTrack((track) => {
+            console.log('[Music] Received music-set-track:', track?.title, track?.path);
+            if (!track || !track.path) return;
+
+            // 在播放列表中查找匹配的曲目
+            const normalizedTrackPath = app.normalizePathForCompare(track.path);
+            let trackIndex = app.playlist.findIndex(t =>
+                app.normalizePathForCompare(t.path) === normalizedTrackPath
+            );
+
+            // 如果路径精确匹配失败，尝试标题+艺术家模糊匹配
+            if (trackIndex === -1 && track.title) {
+                trackIndex = app.playlist.findIndex(t =>
+                    (t.title || '').toLowerCase().includes(track.title.toLowerCase()) ||
+                    (track.title.toLowerCase().includes((t.title || '').toLowerCase()) && (t.title || '').length > 2)
+                );
+            }
+
+            if (trackIndex !== -1) {
+                console.log('[Music] Found track in playlist at index:', trackIndex);
+                app.loadTrack(trackIndex, true); // true = 加载并自动播放
+            } else {
+                console.warn('[Music] music-set-track: Track not found in local playlist:', track.title);
+                // 即使播放列表中没找到，也可尝试直接用 track 信息播放
+                // 将 track 添加到播放列表末尾后播放
+                app.playlist.push(track);
+                const newIndex = app.playlist.length - 1;
+                app.renderPlaylist(app.currentFilteredTracks);
+                app.loadTrack(newIndex, true);
+                // 持久化
+                app.api?.saveMusicPlaylist?.(app.playlist);
+            }
         });
     };
 
@@ -709,8 +825,8 @@ document.addEventListener('DOMContentLoaded', () => {
     app.saveSettings = () => {
         if (app.saveSettingsTimer) clearTimeout(app.saveSettingsTimer);
         app.saveSettingsTimer = setTimeout(() => {
-            if (window.electron) {
-                window.electron.invoke('music-save-settings', {
+            if (app.api?.saveMusicSettings) {
+                app.api.saveMusicSettings({
                     settings: {
                         volume: parseFloat(app.volumeSlider.value),
                         target_samplerate: app.targetUpsamplingRate,
@@ -732,7 +848,9 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const initializeTheme = async () => {
-        if (window.electron) app.applyTheme(await window.electron.invoke('get-theme'));
+        if (app.api?.getCurrentTheme) {
+            app.applyTheme(await app.api.getCurrentTheme());
+        }
     };
 
     init();

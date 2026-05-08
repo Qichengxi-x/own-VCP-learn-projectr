@@ -2,7 +2,7 @@
 //!
 //! REST API compatible with existing frontend, with WebSocket for spectrum data.
 
-use actix_web::{web, App, HttpServer, HttpResponse, middleware, http::Method};
+use actix_web::{dev::ServerHandle, web, App, HttpServer, HttpResponse, middleware, http::Method};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -18,7 +18,6 @@ use crate::player::{AudioPlayer, AudioDeviceInfo, PlayerState};
 use crate::webdav::WebDavConfig;
 use crate::processor::LoudnessDatabase;
 use crate::settings::{SharedSettingsManager, PersistentSettings, PersistentSettingsUpdate};
-use std::sync::atomic::Ordering;
 
 /// Application state shared across handlers
 pub struct AppState {
@@ -42,6 +41,8 @@ pub struct AppState {
     pub scan_task_ttl_secs: u64,
     /// Max time for one analysis job before timeout
     pub analysis_task_timeout_secs: u64,
+    /// Local-only graceful shutdown handle
+    pub shutdown_handle: Mutex<Option<ServerHandle>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -102,6 +103,12 @@ fn validate_path(path: &str) -> Result<String, String> {
         if path.contains("..") || path.contains('\\') {
             return Err("Invalid URL: path traversal characters not allowed".into());
         }
+        // SSRF protection: reject private/link-local IP ranges
+        if let Some(host) = extract_host(path) {
+            if is_private_host(&host) {
+                return Err(format!("URL host '{}' is not allowed (private/internal address)", host));
+            }
+        }
         return Ok(path.to_string());
     }
     
@@ -151,6 +158,30 @@ fn validate_path(path: &str) -> Result<String, String> {
             Err(format!("File not found or inaccessible: {}", path.display()))
         }
     }
+}
+
+/// Extract host from a URL string
+fn extract_host(url: &str) -> Option<String> {
+    // Skip "http://" or "https://"
+    let after_scheme = url.split("//").nth(1)?;
+    let host_port = after_scheme.split('/').next()?;
+    // Remove port if present
+    Some(host_port.split(':').next()?.to_string())
+}
+
+/// Check if a host is a private/internal address (SSRF protection)
+fn is_private_host(host: &str) -> bool {
+    if host == "localhost" { return true; }
+    // Parse dotted-decimal IPv4
+    let parts: Vec<u8> = host.split('.').filter_map(|p| p.parse().ok()).collect();
+    if parts.len() == 4 {
+        return matches!(parts[0],
+            10 | 127          // 10.x.x.x, loopback
+        ) || (parts[0] == 172 && (16..=31).contains(&parts[1])) // 172.16-31.x.x
+          || (parts[0] == 192 && parts[1] == 168)               // 192.168.x.x
+          || (parts[0] == 169 && parts[1] == 254);              // 169.254.x.x link-local
+    }
+    false
 }
 
 // ============ Request/Response Types ============
@@ -417,9 +448,7 @@ fn apply_settings_to_player(player: &mut AudioPlayer, settings: &PersistentSetti
             ("1000", 5), ("2000", 6), ("4000", 7), ("8000", 8), ("16000", 9),
             ("1k", 5), ("2k", 6), ("4k", 7), ("8k", 8), ("16k", 9),
         ].into_iter().collect();
-        
-        let sr = player.shared_state().sample_rate.load(Ordering::Relaxed) as f64;
-        
+
         if player.is_fir_eq_enabled() {
             let mut gains = [0.0_f64; 10];
             for (name, &gain) in bands {
@@ -435,7 +464,6 @@ fn apply_settings_to_player(player: &mut AudioPlayer, settings: &PersistentSetti
                     player.lockfree_eq_params.set_band_gain(idx, gain);
                 }
             }
-            let _ = sr;
         }
     }
     
@@ -583,6 +611,18 @@ async fn cors_preflight() -> HttpResponse {
     HttpResponse::Ok().finish()
 }
 
+async fn shutdown_server(data: web::Data<Arc<AppState>>) -> HttpResponse {
+    let handle = data.shutdown_handle.lock().clone();
+    if let Some(handle) = handle {
+        actix_web::rt::spawn(async move {
+            handle.stop(true).await;
+        });
+        HttpResponse::Ok().json(serde_json::json!({ "status": "shutting_down" }))
+    } else {
+        HttpResponse::ServiceUnavailable().json(serde_json::json!({ "status": "shutdown_handle_unavailable" }))
+    }
+}
+
 // ============ Server Entry Point ============
 
 use crate::config::AppConfig;
@@ -671,6 +711,7 @@ pub async fn run_server(port: u16, config: AppConfig, settings_manager: SharedSe
         scan_task_max_entries,
         scan_task_ttl_secs,
         analysis_task_timeout_secs,
+        shutdown_handle: Mutex::new(None),
     });
     
     log::info!("Starting VCP Audio Engine on http://127.0.0.1:{}", port);
@@ -678,18 +719,20 @@ pub async fn run_server(port: u16, config: AppConfig, settings_manager: SharedSe
     // Print ready signal for parent process
     println!("RUST_AUDIO_ENGINE_READY");
     
-    HttpServer::new(move || {
+    let server_state = Arc::clone(&state);
+    let server = HttpServer::new(move || {
         App::new()
-            .app_data(web::Data::new(Arc::clone(&state)))
+            .app_data(web::Data::new(Arc::clone(&server_state)))
             .wrap(middleware::Logger::default())
             .wrap(
                 middleware::DefaultHeaders::new()
-                    .add(("Access-Control-Allow-Origin", "*"))
+                    .add(("Access-Control-Allow-Origin", "file://"))
                     .add(("Access-Control-Allow-Methods", "GET, POST, OPTIONS"))
                     .add(("Access-Control-Allow-Headers", "Content-Type"))
             )
             // CORS preflight handler - catch all OPTIONS requests
             .default_service(web::route().method(Method::OPTIONS).to(cors_preflight))
+                .route("/shutdown", web::post().to(shutdown_server))
                 .configure(playback::configure_routes)
                 .configure(effects::configure_routes)
                 .configure(settings_handlers::configure_routes)
@@ -697,6 +740,22 @@ pub async fn run_server(port: u16, config: AppConfig, settings_manager: SharedSe
                 .configure(ws_handlers::configure_routes)
     })
     .bind(("127.0.0.1", port))?
-    .run()
-    .await
+    .run();
+
+    {
+        let mut shutdown_handle = state.shutdown_handle.lock();
+        *shutdown_handle = Some(server.handle());
+    }
+
+    let server_result = server.await;
+
+    if let Ok(app_state) = Arc::try_unwrap(state) {
+        if let Ok(runtime) = Arc::try_unwrap(app_state.analysis_runtime) {
+            let _ = actix_web::rt::task::spawn_blocking(move || {
+                runtime.shutdown_timeout(Duration::from_secs(2));
+            }).await;
+        }
+    }
+
+    server_result
 }

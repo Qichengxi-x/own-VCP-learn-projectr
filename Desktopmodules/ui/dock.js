@@ -16,12 +16,14 @@
 'use strict';
 
 (function () {
+    const desktopApi = window.desktopAPI || window.electronAPI;
     const { state, domRefs, CONSTANTS } = window.VCPDesktop;
 
     let dockElement = null;
     let dockItemsContainer = null;
     let dockDrawer = null;
     let dockDrawerList = null;
+    let dockDrawerSearch = null;
     let isDrawerOpen = false;
 
     // Dock 内部拖拽排序状态
@@ -44,8 +46,14 @@
         dockItemsContainer = document.getElementById('desktop-dock-items');
         dockDrawer = document.getElementById('desktop-dock-drawer');
         dockDrawerList = document.getElementById('desktop-dock-drawer-list');
+        dockDrawerSearch = document.getElementById('desktop-dock-drawer-search');
 
         if (!dockElement) return;
+
+        // 初始应用 Dock 位置
+        const pos = state.dock.position || 'bottom';
+        const dist = state.dock.edgeDistance ?? 12;
+        applyDockPosition(pos, dist);
 
         // 扫描按钮
         const scanBtn = document.getElementById('desktop-dock-scan-btn');
@@ -71,6 +79,17 @@
             drawerCloseBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 toggleDrawer(false);
+            });
+        }
+
+        // 抽屉搜索框
+        if (dockDrawerSearch) {
+            dockDrawerSearch.addEventListener('input', () => {
+                renderDrawer(dockDrawerSearch.value.trim());
+            });
+            // 阻止搜索框的点击事件冒泡（防止关闭抽屉）
+            dockDrawerSearch.addEventListener('click', (e) => {
+                e.stopPropagation();
             });
         }
 
@@ -198,7 +217,8 @@
             const htmlHost = document.createElement('span');
             htmlHost.className = 'desktop-dock-icon-svg'; // 复用 SVG 容器样式
             const shadow = htmlHost.attachShadow({ mode: 'closed' });
-            shadow.innerHTML = item.htmlIcon;
+            // 注入缩放约束：用包裹容器强制 HTML 图标内容缩放到指定尺寸
+            shadow.innerHTML = `<style>:host{display:block;width:100%;height:100%;overflow:hidden;}.vcp-html-icon-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;transform-origin:center center;}</style><div class="vcp-html-icon-wrap">${item.htmlIcon}</div>`;
             iconWrapper.appendChild(htmlHost);
         } else if (item.svgIcon) {
             // 内联 SVG 图标（AI 原生生成，支持 currentColor 主题适配）
@@ -295,7 +315,7 @@
             e.dataTransfer.dropEffect = 'move';
 
             // 计算插入位置
-            const targetIndex = getDragOverIndex(e.clientX);
+            const targetIndex = getDragOverIndex(e.clientX, e.clientY);
             if (targetIndex !== dragSortState.dropTargetIndex) {
                 dragSortState.dropTargetIndex = targetIndex;
                 updateDragSortIndicators(targetIndex);
@@ -368,17 +388,23 @@
     }
 
     /**
-     * 根据鼠标 X 坐标计算拖拽插入位置索引
+     * 根据鼠标坐标计算拖拽插入位置索引（支持横向和纵向）
      */
-    function getDragOverIndex(clientX) {
+    function getDragOverIndex(clientX, clientY) {
         const icons = dockItemsContainer.querySelectorAll('.desktop-dock-icon');
         if (icons.length === 0) return 0;
 
+        const pos = state.dock.position || 'bottom';
+        const isVertical = pos === 'left' || pos === 'right';
+
         for (let i = 0; i < icons.length; i++) {
             const rect = icons[i].getBoundingClientRect();
-            const midX = rect.left + rect.width / 2;
-            if (clientX < midX) {
-                return i;
+            if (isVertical) {
+                const midY = rect.top + rect.height / 2;
+                if (clientY < midY) return i;
+            } else {
+                const midX = rect.left + rect.width / 2;
+                if (clientX < midX) return i;
             }
         }
         return icons.length;
@@ -429,8 +455,18 @@
         isDrawerOpen = forceState !== undefined ? forceState : !isDrawerOpen;
 
         if (isDrawerOpen) {
+            // 清空搜索框并渲染全部应用
+            if (dockDrawerSearch) {
+                dockDrawerSearch.value = '';
+            }
             renderDrawer();
+            // 根据 Dock 位置调整抽屉对齐
+            updateDrawerPosition();
             dockDrawer.classList.add('open');
+            // 自动聚焦搜索框
+            setTimeout(() => {
+                if (dockDrawerSearch) dockDrawerSearch.focus();
+            }, 100);
         } else {
             dockDrawer.classList.remove('open');
         }
@@ -439,25 +475,42 @@
     /**
      * 渲染抽屉中的全部应用
      */
-    function renderDrawer() {
+    function renderDrawer(filter) {
         if (!dockDrawerList) return;
 
         dockDrawerList.innerHTML = '';
 
-        if (state.dock.items.length === 0) {
-            dockDrawerList.innerHTML = '<div class="desktop-dock-drawer-empty">暂无应用<br><span style="font-size:11px;opacity:0.5;">点击右下角扫描按钮导入桌面快捷方式</span></div>';
+        // 根据搜索关键词过滤
+        let items = state.dock.items;
+        if (filter) {
+            const lowerFilter = filter.toLowerCase();
+            items = items.filter(item => {
+                const nameMatch = item.name && item.name.toLowerCase().includes(lowerFilter);
+                const descMatch = item.description && item.description.toLowerCase().includes(lowerFilter);
+                const pathMatch = item.targetPath && item.targetPath.toLowerCase().includes(lowerFilter);
+                return nameMatch || descMatch || pathMatch;
+            });
+        }
+
+        if (items.length === 0) {
+            const emptyMsg = filter
+                ? `未找到匹配 "${filter}" 的应用`
+                : '暂无应用<br><span style="font-size:11px;opacity:0.5;">点击右下角扫描按钮导入桌面快捷方式</span>';
+            dockDrawerList.innerHTML = `<div class="desktop-dock-drawer-empty">${emptyMsg}</div>`;
             return;
         }
 
-        state.dock.items.forEach((item, index) => {
+        items.forEach((item, index) => {
             const card = document.createElement('div');
             card.className = 'desktop-dock-drawer-item';
             card.title = item.description || item.name;
 
             // 图标渲染：icon(PNG/SVG文件) > animatedIcon(GIF) > svgIcon(内联SVG) > 默认
             const drawerDisplayIcon = item.icon || item.animatedIcon;
+            let img = null;
+
             if (drawerDisplayIcon) {
-                const img = document.createElement('img');
+                img = document.createElement('img');
                 img.src = drawerDisplayIcon;
                 img.className = 'desktop-dock-drawer-item-icon';
                 img.draggable = false;
@@ -476,7 +529,7 @@
                 const htmlHost = document.createElement('span');
                 htmlHost.className = 'desktop-dock-drawer-item-svg';
                 const shadow = htmlHost.attachShadow({ mode: 'closed' });
-                shadow.innerHTML = item.htmlIcon;
+                shadow.innerHTML = `<style>:host{display:block;width:100%;height:100%;overflow:hidden;}.vcp-html-icon-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;transform-origin:center center;}</style><div class="vcp-html-icon-wrap">${item.htmlIcon}</div>`;
                 card.appendChild(htmlHost);
             } else if (item.svgIcon) {
                 const svgEl = document.createElement('span');
@@ -484,7 +537,7 @@
                 svgEl.innerHTML = item.svgIcon;
                 card.appendChild(svgEl);
             } else {
-                const img = document.createElement('img');
+                img = document.createElement('img');
                 img.src = '../assets/setting.png';
                 img.className = 'desktop-dock-drawer-item-icon';
                 img.draggable = false;
@@ -492,7 +545,7 @@
             }
 
             // GIF 动画图标：hover 时播放，移出时恢复静态
-            if (item.animatedIcon) {
+            if (item.animatedIcon && img) {
                 const preloadGif = new Image();
                 preloadGif.src = item.animatedIcon;
                 const staticSrc = item.icon || item.animatedIcon;
@@ -534,7 +587,7 @@
             delBtn.addEventListener('click', (e) => {
                 e.stopPropagation();
                 removeDockItem(item.id);
-                renderDrawer();
+                renderDrawer(dockDrawerSearch ? dockDrawerSearch.value.trim() : '');
             });
             card.appendChild(delBtn);
 
@@ -561,7 +614,7 @@
         // 直接设置 item 的 visible 属性，不再通过数组位置判断
         item.visible = shouldBeVisible;
         renderDock();
-        renderDrawer();
+        renderDrawer(dockDrawerSearch ? dockDrawerSearch.value.trim() : '');
         saveDockConfig();
     }
 
@@ -606,9 +659,9 @@
         }
 
         // 快捷方式 - 通过 IPC 启动
-        if (window.electronAPI?.desktopShortcutLaunch) {
+        if (desktopApi?.desktopShortcutLaunch) {
             try {
-                const result = await window.electronAPI.desktopShortcutLaunch(item);
+                const result = await desktopApi.desktopShortcutLaunch(item);
                 if (!result.success) {
                     console.error('[Dock] Launch failed:', result.error);
                     if (window.VCPDesktop.status) {
@@ -676,7 +729,7 @@
             );
             if (!existing) {
                 const id = `shortcut_${Date.now()}_${Math.random().toString(36).substr(2, 4)}_${addedCount}`;
-                state.dock.items.push({
+                const newItem = {
                     id,
                     name: sc.name,
                     icon: sc.icon || '',
@@ -687,7 +740,12 @@
                     originalPath: sc.originalPath || '',
                     type: 'shortcut',
                     visible: true,
-                });
+                };
+                // 保留 URL 快捷方式标记（用于 steam:// 等协议链接的启动）
+                if (sc.isUrlShortcut) {
+                    newItem.isUrlShortcut = true;
+                }
+                state.dock.items.push(newItem);
                 addedCount++;
             }
         }
@@ -718,7 +776,7 @@
      * 扫描 Windows 桌面上的 .lnk 快捷方式并导入
      */
     async function scanWindowsShortcuts() {
-        if (!window.electronAPI?.desktopScanShortcuts) {
+        if (!desktopApi?.desktopScanShortcuts) {
             console.warn('[Dock] desktopScanShortcuts API not available');
             return;
         }
@@ -729,7 +787,7 @@
         }
 
         try {
-            const result = await window.electronAPI.desktopScanShortcuts();
+            const result = await desktopApi.desktopScanShortcuts();
             if (result?.success && result.shortcuts) {
                 const count = addDockItems(result.shortcuts);
                 if (window.VCPDesktop.status) {
@@ -780,15 +838,16 @@
                 if (!files || files.length === 0) return;
 
                 e.preventDefault();
-                const lnkPaths = [];
+                const shortcutPaths = [];
                 for (let i = 0; i < files.length; i++) {
-                    if (files[i].name.toLowerCase().endsWith('.lnk')) {
-                        lnkPaths.push(files[i].path);
+                    const name = files[i].name.toLowerCase();
+                    if (name.endsWith('.lnk') || name.endsWith('.url')) {
+                        shortcutPaths.push(files[i].path);
                     }
                 }
 
-                if (lnkPaths.length > 0) {
-                    await importLnkFiles(lnkPaths);
+                if (shortcutPaths.length > 0) {
+                    await importLnkFiles(shortcutPaths);
                 }
             });
         }
@@ -822,16 +881,17 @@
                 // 处理外部 .lnk 文件拖入桌面
                 const files = e.dataTransfer.files;
                 if (files && files.length > 0) {
-                    const lnkPaths = [];
+                    const shortcutPaths = [];
                     for (let i = 0; i < files.length; i++) {
-                        if (files[i].name.toLowerCase().endsWith('.lnk')) {
-                            lnkPaths.push(files[i].path);
+                        const name = files[i].name.toLowerCase();
+                        if (name.endsWith('.lnk') || name.endsWith('.url')) {
+                            shortcutPaths.push(files[i].path);
                         }
                     }
-                    if (lnkPaths.length > 0) {
+                    if (shortcutPaths.length > 0) {
                         e.preventDefault();
                         // 先导入到 Dock
-                        const shortcuts = await importLnkFiles(lnkPaths);
+                        const shortcuts = await importLnkFiles(shortcutPaths);
                         // 同时在桌面上创建图标
                         if (shortcuts && shortcuts.length > 0) {
                             let offsetX = 0;
@@ -850,10 +910,10 @@
      * 导入 .lnk 文件到 Dock
      */
     async function importLnkFiles(filePaths) {
-        if (!window.electronAPI?.desktopShortcutParseBatch) return [];
+        if (!desktopApi?.desktopShortcutParseBatch) return [];
 
         try {
-            const result = await window.electronAPI.desktopShortcutParseBatch(filePaths);
+            const result = await desktopApi.desktopShortcutParseBatch(filePaths);
             if (result?.success && result.shortcuts) {
                 const count = addDockItems(result.shortcuts);
                 if (window.VCPDesktop.status) {
@@ -905,9 +965,15 @@
             iconEl.dataset.originalPath = item.originalPath || '';
         }
 
-        // 定位
-        const adjustedX = Math.max(10, Math.min(x - 32, window.innerWidth - 80));
-        const adjustedY = Math.max(CONSTANTS.TITLE_BAR_HEIGHT + 4, Math.min(y - 32, window.innerHeight - 120));
+        // 定位（如果传入的是精确坐标 _exactPos=true，则跳过偏移调整）
+        let adjustedX, adjustedY;
+        if (item._exactPos) {
+            adjustedX = x;
+            adjustedY = y;
+        } else {
+            adjustedX = Math.max(10, Math.min(x - 32, window.innerWidth - 80));
+            adjustedY = Math.max(CONSTANTS.TITLE_BAR_HEIGHT + 4, Math.min(y - 32, window.innerHeight - 120));
+        }
         iconEl.style.left = `${adjustedX}px`;
         iconEl.style.top = `${adjustedY}px`;
 
@@ -959,7 +1025,7 @@
             const htmlHost = document.createElement('span');
             htmlHost.className = 'desktop-shortcut-icon-svg';
             const shadow = htmlHost.attachShadow({ mode: 'closed' });
-            shadow.innerHTML = item.htmlIcon;
+            shadow.innerHTML = `<style>:host{display:block;width:100%;height:100%;overflow:hidden;}.vcp-html-icon-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;transform-origin:center center;}</style><div class="vcp-html-icon-wrap">${item.htmlIcon}</div>`;
             iconEl.appendChild(htmlHost);
         } else if (item.svgIcon) {
             const svgEl = document.createElement('span');
@@ -1016,19 +1082,29 @@
 
         canvas.appendChild(iconEl);
 
-        // 保存到状态
+        // 保存到状态（保留完整的图标信息，确保预设恢复时图标不丢失）
         const iconState = {
             id: item.id || `dicon_${Date.now()}`,
             name: item.name,
             icon: item.icon,
+            animatedIcon: item.animatedIcon || null,
+            svgIcon: item.svgIcon || null,
+            htmlIcon: item.htmlIcon || null,
+            emoji: item.emoji || null,
             targetPath: item.targetPath,
             args: item.args,
             workingDir: item.workingDir,
             originalPath: item.originalPath,
+            description: item.description || '',
+            type: item.type || 'shortcut',
+            appAction: item.appAction || null,
             x: adjustedX,
             y: adjustedY,
         };
         state.desktopIcons.push(iconState);
+
+        // 自动保存桌面图标布局
+        saveDesktopIconsDebounced();
 
         // 进入动画
         iconEl.classList.add('entering');
@@ -1046,6 +1122,8 @@
 
         iconEl.addEventListener('mousedown', (e) => {
             if (e.button !== 0) return;
+            // 锁定状态下禁止拖拽桌面图标
+            if (state.desktopLocked) return;
             isDragging = false;
             startX = e.clientX;
             startY = e.clientY;
@@ -1070,13 +1148,26 @@
                 document.removeEventListener('mouseup', onUp);
                 if (isDragging) {
                     iconEl.classList.remove('dragging');
+
+                    // 网格对齐吸附
+                    if (state.globalSettings?.desktopIcon?.gridSnap) {
+                        snapToGrid(iconEl);
+                    }
+
                     // 更新状态中的位置
                     const targetPath = iconEl.dataset.targetPath;
-                    const iconState = state.desktopIcons.find(i => i.targetPath === targetPath);
+                    const appId = iconEl.dataset.appId;
+                    const iconState = state.desktopIcons.find(i =>
+                        (targetPath && i.targetPath === targetPath) ||
+                        (appId && i.id === appId)
+                    );
                     if (iconState) {
                         iconState.x = parseInt(iconEl.style.left) || 0;
                         iconState.y = parseInt(iconEl.style.top) || 0;
                     }
+
+                    // 自动保存桌面图标布局
+                    saveDesktopIconsDebounced();
                 }
             };
 
@@ -1144,6 +1235,8 @@
                         }
                         item.icon = null;
                         item.htmlIcon = iconData.htmlContent;
+                        // 同步更新桌面上的同源图标 DOM
+                        updateDesktopIconsByTargetHtml(item.targetPath, iconData.htmlContent);
                     } else {
                         // 图片/SVG/GIF 图标：使用 dataUrl
                         if (stateItem) {
@@ -1160,6 +1253,17 @@
             }
         });
         dockContextMenu.appendChild(changeIconBtn);
+
+        // 恢复默认图标
+        const restoreIconBtn = document.createElement('button');
+        restoreIconBtn.className = 'desktop-context-menu-item';
+        restoreIconBtn.textContent = '🔄 恢复默认图标';
+        restoreIconBtn.addEventListener('click', () => {
+            dockContextMenu.remove();
+            dockContextMenu = null;
+            handleRestoreIcon(item, null, true);
+        });
+        dockContextMenu.appendChild(restoreIconBtn);
 
         const divider = document.createElement('div');
         divider.className = 'desktop-context-menu-divider';
@@ -1245,29 +1349,63 @@
             if (window.VCPDesktop.iconPicker) {
                 window.VCPDesktop.iconPicker.open((iconData) => {
                     const targetPath = iconEl.dataset.targetPath;
+                    const appId = iconEl.dataset.appId;
                     if (iconData.iconType === 'html' && iconData.htmlContent) {
-                        // HTML 图标：需要重新创建桌面图标 DOM（无法简单替换 src）
+                        // HTML 图标：替换桌面图标 DOM 中的图标元素
                         item.icon = null;
                         item.htmlIcon = iconData.htmlContent;
-                        const iconState = state.desktopIcons.find(i => i.targetPath === targetPath);
+                        // 更新 state
+                        const iconState = state.desktopIcons.find(i =>
+                            (targetPath && i.targetPath === targetPath) ||
+                            (appId && i.id === appId)
+                        );
                         if (iconState) { iconState.icon = null; iconState.htmlIcon = iconData.htmlContent; }
-                        const dockItem = state.dock.items.find(i => i.targetPath === targetPath);
+                        // 替换当前桌面图标 DOM 中的图标元素
+                        replaceDesktopIconElement(iconEl, 'html', iconData.htmlContent);
+                        // 同步 Dock
+                        const dockItem = state.dock.items.find(i =>
+                            (targetPath && i.targetPath === targetPath) ||
+                            (appId && i.id === appId)
+                        );
                         if (dockItem) { dockItem.icon = null; dockItem.htmlIcon = iconData.htmlContent; renderDock(); saveDockConfig(); }
+                        // 自动保存桌面图标布局
+                        saveDesktopIconsDebounced();
                     } else {
-                        // 图片/SVG/GIF：直接替换 src
-                        const imgEl = iconEl.querySelector('.desktop-shortcut-icon-img');
-                        if (imgEl) { imgEl.src = iconData.dataUrl; }
-                        const iconState = state.desktopIcons.find(i => i.targetPath === targetPath);
-                        if (iconState) { iconState.icon = iconData.dataUrl; }
-                        const dockItem = state.dock.items.find(i => i.targetPath === targetPath);
-                        if (dockItem) { dockItem.icon = iconData.dataUrl; dockItem.htmlIcon = null; renderDock(); saveDockConfig(); }
+                        // 图片/SVG/GIF：替换桌面图标 DOM 中的图标元素
                         item.icon = iconData.dataUrl;
                         item.htmlIcon = null;
+                        // 更新 state
+                        const iconState = state.desktopIcons.find(i =>
+                            (targetPath && i.targetPath === targetPath) ||
+                            (appId && i.id === appId)
+                        );
+                        if (iconState) { iconState.icon = iconData.dataUrl; iconState.htmlIcon = null; }
+                        // 替换当前桌面图标 DOM 中的图标元素
+                        replaceDesktopIconElement(iconEl, 'image', iconData.dataUrl);
+                        // 同步 Dock
+                        const dockItem = state.dock.items.find(i =>
+                            (targetPath && i.targetPath === targetPath) ||
+                            (appId && i.id === appId)
+                        );
+                        if (dockItem) { dockItem.icon = iconData.dataUrl; dockItem.htmlIcon = null; renderDock(); saveDockConfig(); }
+                        // 自动保存桌面图标布局
+                        saveDesktopIconsDebounced();
                     }
                 });
             }
         });
         dockContextMenu.appendChild(changeIconBtn);
+
+        // 恢复默认图标
+        const restoreIconBtn = document.createElement('button');
+        restoreIconBtn.className = 'desktop-context-menu-item';
+        restoreIconBtn.textContent = '🔄 恢复默认图标';
+        restoreIconBtn.addEventListener('click', () => {
+            dockContextMenu.remove();
+            dockContextMenu = null;
+            handleRestoreIcon(item, iconEl, false);
+        });
+        dockContextMenu.appendChild(restoreIconBtn);
 
         const divider = document.createElement('div');
         divider.className = 'desktop-context-menu-divider';
@@ -1283,9 +1421,15 @@
             iconEl.addEventListener('animationend', () => {
                 iconEl.remove();
                 // 从状态中移除
-                const targetPath = iconEl.dataset.targetPath;
-                const idx = state.desktopIcons.findIndex(i => i.targetPath === targetPath);
+                const rmTargetPath = iconEl.dataset.targetPath;
+                const rmAppId = iconEl.dataset.appId;
+                const idx = state.desktopIcons.findIndex(i =>
+                    (rmTargetPath && i.targetPath === rmTargetPath) ||
+                    (rmAppId && i.id === rmAppId)
+                );
                 if (idx >= 0) state.desktopIcons.splice(idx, 1);
+                // 自动保存桌面图标布局
+                saveDesktopIconsDebounced();
             }, { once: true });
         });
         dockContextMenu.appendChild(removeBtn);
@@ -1327,13 +1471,116 @@
     // ============================================================
 
     /**
+     * 恢复默认图标逻辑
+     */
+    async function handleRestoreIcon(item, iconEl, isDock) {
+        let defaultIcon = null;
+        let defaultHtmlIcon = null;
+        let defaultSvgIcon = null;
+
+        if (item.type === 'vchat-app') {
+            const vApps = window.VCPDesktop.vchatApps;
+            const allApps = [...(vApps?.VCHAT_APPS || []), ...(vApps?.SYSTEM_TOOLS || [])];
+            const appDef = allApps.find(a => a.id === item.id);
+            if (appDef) {
+                defaultIcon = appDef.icon || null;
+                defaultHtmlIcon = appDef.htmlIcon || null;
+                defaultSvgIcon = appDef.svgIcon || null;
+            }
+        } else if (item.type === 'shortcut') {
+            if (desktopApi?.desktopShortcutParseBatch) {
+                const path = item.originalPath || item.targetPath;
+                if (path) {
+                    try {
+                        const result = await desktopApi.desktopShortcutParseBatch([path]);
+                        if (result?.success && result.shortcuts?.length > 0) {
+                            defaultIcon = result.shortcuts[0].icon;
+                        }
+                    } catch (err) {
+                        console.error('[Dock] Restore icon error:', err);
+                    }
+                }
+            }
+        }
+
+        // 如果找到了默认图标（任一形式）
+        if (defaultIcon !== null || defaultHtmlIcon !== null || defaultSvgIcon !== null) {
+            const targetPath = item.targetPath;
+            const appId = item.id;
+            const isVchatApp = item.type === 'vchat-app';
+
+            // 1. 更新 Dock 状态
+            const dockItem = state.dock.items.find(i => i.id === appId || (targetPath && i.targetPath === targetPath));
+            if (dockItem) {
+                dockItem.icon = defaultIcon;
+                dockItem.htmlIcon = defaultHtmlIcon;
+                dockItem.svgIcon = defaultSvgIcon;
+                renderDock();
+                saveDockConfig();
+            }
+
+            // 2. 更新桌面图标状态
+            state.desktopIcons.forEach(iconState => {
+                const match = isVchatApp
+                    ? (iconState.id === appId)
+                    : (targetPath && iconState.targetPath === targetPath);
+                
+                if (match) {
+                    iconState.icon = defaultIcon;
+                    iconState.htmlIcon = defaultHtmlIcon;
+                    iconState.svgIcon = defaultSvgIcon;
+                }
+            });
+
+            // 3. 更新桌面图标 DOM
+            const canvas = domRefs.canvas;
+            if (canvas) {
+                const icons = canvas.querySelectorAll('.desktop-shortcut-icon');
+                icons.forEach(el => {
+                    const elAppId = el.dataset.appId;
+                    const elTargetPath = el.dataset.targetPath;
+                    const match = isVchatApp
+                        ? (elAppId === appId)
+                        : (targetPath && elTargetPath === targetPath);
+                    
+                    if (match) {
+                        // 优先使用图片图标，与 createDesktopIcon 逻辑一致
+                        if (defaultIcon) {
+                            replaceDesktopIconElement(el, 'image', defaultIcon);
+                        } else if (defaultHtmlIcon) {
+                            replaceDesktopIconElement(el, 'html', defaultHtmlIcon);
+                        } else if (defaultSvgIcon) {
+                            replaceDesktopIconElement(el, 'html', defaultSvgIcon);
+                        }
+                    }
+                });
+            }
+
+            // 4. 自动保存桌面图标布局
+            saveDesktopIconsDebounced();
+
+            if (window.VCPDesktop.status) {
+                window.VCPDesktop.status.update('connected', `已恢复默认图标: ${item.name}`);
+                window.VCPDesktop.status.show();
+                setTimeout(() => window.VCPDesktop.status.hide(), 2000);
+            }
+        } else {
+            if (window.VCPDesktop.status) {
+                window.VCPDesktop.status.update('waiting', `无法获取默认图标: ${item.name}`);
+                window.VCPDesktop.status.show();
+                setTimeout(() => window.VCPDesktop.status.hide(), 2000);
+            }
+        }
+    }
+
+    /**
      * 保存 Dock 配置到磁盘
      */
     async function saveDockConfig() {
-        if (!window.electronAPI?.desktopSaveDock) return;
+        if (!desktopApi?.desktopSaveDock) return;
 
         try {
-            await window.electronAPI.desktopSaveDock({
+            await desktopApi.desktopSaveDock({
                 items: state.dock.items,
                 maxVisible: state.dock.maxVisible,
             });
@@ -1346,10 +1593,10 @@
      * 从磁盘加载 Dock 配置
      */
     async function loadDockConfig() {
-        if (!window.electronAPI?.desktopLoadDock) return;
+        if (!desktopApi?.desktopLoadDock) return;
 
         try {
-            const result = await window.electronAPI.desktopLoadDock();
+            const result = await desktopApi.desktopLoadDock();
             if (result?.success && result.data) {
                 state.dock.items = result.data.items || [];
                 // 兼容旧数据：没有 visible 字段的 item 根据原来的位置逻辑设置默认值
@@ -1373,7 +1620,7 @@
     // ============================================================
 
     /**
-     * 更新桌面上所有同源（相同 targetPath）图标的显示
+     * 更新桌面上所有同源（相同 targetPath）图标的显示（图片类型）
      */
     function updateDesktopIconsByTarget(targetPath, newIconSrc) {
         if (!targetPath) return;
@@ -1382,18 +1629,294 @@
 
         const icons = canvas.querySelectorAll(`.desktop-shortcut-icon[data-target-path="${CSS.escape(targetPath)}"]`);
         icons.forEach(iconEl => {
-            const imgEl = iconEl.querySelector('.desktop-shortcut-icon-img');
-            if (imgEl) {
-                imgEl.src = newIconSrc;
-            }
+            replaceDesktopIconElement(iconEl, 'image', newIconSrc);
         });
 
         // 同步状态
         state.desktopIcons.forEach(iconState => {
             if (iconState.targetPath === targetPath) {
                 iconState.icon = newIconSrc;
+                iconState.htmlIcon = null;
             }
         });
+
+        // 自动保存桌面图标布局
+        saveDesktopIconsDebounced();
+    }
+
+    /**
+     * 更新桌面上所有同源（相同 targetPath）图标的显示（HTML 类型）
+     */
+    function updateDesktopIconsByTargetHtml(targetPath, htmlContent) {
+        if (!targetPath) return;
+        const canvas = domRefs.canvas;
+        if (!canvas) return;
+
+        const icons = canvas.querySelectorAll(`.desktop-shortcut-icon[data-target-path="${CSS.escape(targetPath)}"]`);
+        icons.forEach(iconEl => {
+            replaceDesktopIconElement(iconEl, 'html', htmlContent);
+        });
+
+        // 同步状态
+        state.desktopIcons.forEach(iconState => {
+            if (iconState.targetPath === targetPath) {
+                iconState.icon = null;
+                iconState.htmlIcon = htmlContent;
+            }
+        });
+
+        // 自动保存桌面图标布局
+        saveDesktopIconsDebounced();
+    }
+
+    /**
+     * 替换桌面图标 DOM 中的图标元素（支持 image/html 类型切换）
+     * @param {HTMLElement} iconEl - 桌面图标容器 (.desktop-shortcut-icon)
+     * @param {string} type - 'image' | 'html'
+     * @param {string} content - dataUrl (image) 或 htmlContent (html)
+     */
+    function replaceDesktopIconElement(iconEl, type, content) {
+        // 移除旧的图标元素（img / span.desktop-shortcut-icon-svg / span.desktop-shortcut-icon-emoji）
+        const oldImg = iconEl.querySelector('.desktop-shortcut-icon-img');
+        const oldSvg = iconEl.querySelector('.desktop-shortcut-icon-svg');
+        const oldEmoji = iconEl.querySelector('.desktop-shortcut-icon-emoji');
+        const oldPlaceholder = iconEl.querySelector('.desktop-shortcut-icon-placeholder');
+        if (oldImg) oldImg.remove();
+        if (oldSvg) oldSvg.remove();
+        if (oldEmoji) oldEmoji.remove();
+        if (oldPlaceholder) oldPlaceholder.remove();
+
+        // 在 label 之前插入新图标元素
+        const label = iconEl.querySelector('.desktop-shortcut-icon-label');
+
+        if (type === 'html') {
+            const htmlHost = document.createElement('span');
+            htmlHost.className = 'desktop-shortcut-icon-svg';
+            const shadow = htmlHost.attachShadow({ mode: 'closed' });
+            shadow.innerHTML = `<style>:host{display:block;width:100%;height:100%;overflow:hidden;}.vcp-html-icon-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;transform-origin:center center;}</style><div class="vcp-html-icon-wrap">${content}</div>`;
+            if (label) {
+                iconEl.insertBefore(htmlHost, label);
+            } else {
+                iconEl.appendChild(htmlHost);
+            }
+        } else {
+            // image 类型
+            const img = document.createElement('img');
+            img.src = content;
+            img.className = 'desktop-shortcut-icon-img';
+            img.draggable = false;
+            img.onerror = function () {
+                if (this.src !== new URL('../assets/setting.png', location.href).href) {
+                    this.src = '../assets/setting.png';
+                }
+            };
+            if (label) {
+                iconEl.insertBefore(img, label);
+            } else {
+                iconEl.appendChild(img);
+            }
+        }
+    }
+
+    // ============================================================
+    // Dock 四向定位
+    // ============================================================
+
+    /**
+     * 应用 Dock 的位置和边缘距离
+     * @param {string} position - 'top' | 'bottom' | 'left' | 'right'
+     * @param {number} edgeDistance - 边缘距离 (px)
+     */
+    function applyDockPosition(position, edgeDistance) {
+        if (!dockElement) return;
+
+        const pos = position || 'bottom';
+        const dist = edgeDistance ?? 12;
+
+        // 清除所有方向类
+        dockElement.classList.remove('dock-top', 'dock-bottom', 'dock-left', 'dock-right');
+        dockElement.classList.add(`dock-${pos}`);
+
+        // 重置所有定位属性（使用 'auto' 覆盖 CSS 默认值，避免 top+bottom 同时生效导致铺满）
+        dockElement.style.top = 'auto';
+        dockElement.style.bottom = 'auto';
+        dockElement.style.left = 'auto';
+        dockElement.style.right = 'auto';
+        dockElement.style.transform = 'none';
+
+        // 根据位置设置定位
+        switch (pos) {
+            case 'top':
+                dockElement.style.top = `${dist}px`;
+                dockElement.style.left = '50%';
+                dockElement.style.transform = 'translateX(-50%)';
+                dockElement.style.flexDirection = 'row';
+                if (dockItemsContainer) dockItemsContainer.style.flexDirection = 'row';
+                break;
+            case 'bottom':
+                dockElement.style.bottom = `${dist}px`;
+                dockElement.style.left = '50%';
+                dockElement.style.transform = 'translateX(-50%)';
+                dockElement.style.flexDirection = 'row';
+                if (dockItemsContainer) dockItemsContainer.style.flexDirection = 'row';
+                break;
+            case 'left':
+                dockElement.style.left = `${dist}px`;
+                dockElement.style.top = '50%';
+                dockElement.style.transform = 'translateY(-50%)';
+                dockElement.style.flexDirection = 'column';
+                if (dockItemsContainer) dockItemsContainer.style.flexDirection = 'column';
+                break;
+            case 'right':
+                dockElement.style.right = `${dist}px`;
+                dockElement.style.top = '50%';
+                dockElement.style.transform = 'translateY(-50%)';
+                dockElement.style.flexDirection = 'column';
+                if (dockItemsContainer) dockItemsContainer.style.flexDirection = 'column';
+                break;
+        }
+
+        // 更新运行时状态
+        state.dock.position = pos;
+        state.dock.edgeDistance = dist;
+
+        // 更新抽屉位置
+        updateDrawerPosition();
+    }
+
+    /**
+     * 根据 Dock 位置更新抽屉面板的对齐方式
+     */
+    function updateDrawerPosition() {
+        if (!dockDrawer) return;
+        const pos = state.dock.position || 'bottom';
+
+        // 清除旧的定位类
+        dockDrawer.classList.remove('drawer-from-top', 'drawer-from-bottom', 'drawer-from-left', 'drawer-from-right');
+        dockDrawer.classList.add(`drawer-from-${pos}`);
+    }
+
+    // ============================================================
+    // 桌面图标网格吸附
+    // ============================================================
+
+    /**
+     * 将桌面图标吸附到最近的网格位置
+     * @param {HTMLElement} iconEl - 桌面图标 DOM 元素
+     */
+    function snapToGrid(iconEl) {
+        const iconSize = state.globalSettings?.desktopIcon?.iconSize || 40;
+        // 网格单元尺寸 = 图标容器宽度（iconSize + 32px padding）+ 间距
+        const cellW = iconSize + 40;  // 水平单元（含间距）
+        const cellH = iconSize + 52;  // 垂直单元（含标签 + 间距）
+        const padLeft = 16;           // 左侧起始边距
+        const padTop = 42;            // 顶部起始边距（标题栏下方）
+
+        let x = parseInt(iconEl.style.left) || 0;
+        let y = parseInt(iconEl.style.top) || 0;
+
+        // 计算最近的网格位置
+        const col = Math.max(0, Math.round((x - padLeft) / cellW));
+        const row = Math.max(0, Math.round((y - padTop) / cellH));
+
+        const snapX = col * cellW + padLeft;
+        const snapY = row * cellH + padTop;
+
+        // 平滑吸附动画
+        iconEl.style.transition = 'left 0.15s ease, top 0.15s ease';
+        iconEl.style.left = `${snapX}px`;
+        iconEl.style.top = `${snapY}px`;
+
+        // 动画结束后移除 transition 避免影响后续拖拽
+        setTimeout(() => {
+            iconEl.style.transition = '';
+        }, 160);
+    }
+
+    // ============================================================
+    // 桌面图标持久化（自动保存/恢复）
+    // ============================================================
+
+    let _saveDesktopIconsTimer = null;
+
+    /**
+     * 防抖保存桌面图标（避免频繁写入）
+     */
+    function saveDesktopIconsDebounced() {
+        // 恢复期间不自动保存（避免数据翻倍）
+        if (_isRestoringIcons) return;
+        if (_saveDesktopIconsTimer) clearTimeout(_saveDesktopIconsTimer);
+        _saveDesktopIconsTimer = setTimeout(() => {
+            saveDesktopIcons();
+        }, 800);
+    }
+
+    /**
+     * 保存桌面图标到 layout.json 的 currentDesktopIcons 字段
+     * 使用增量更新 API，避免与其他模块的读写竞态
+     */
+    async function saveDesktopIcons() {
+        if (!desktopApi?.desktopPatchLayout) return;
+
+        try {
+            const iconsCopy = state.desktopIcons.map(icon => {
+                const copy = {...icon};
+                delete copy._exactPos; // 清除临时标记
+                return copy;
+            });
+            await desktopApi.desktopPatchLayout({
+                currentDesktopIcons: iconsCopy,
+                desktopIcons: undefined, // 清除旧字段
+            });
+            console.log(`[Dock] Desktop icons saved: ${state.desktopIcons.length} icons`);
+        } catch (err) {
+            console.error('[Dock] Save desktop icons error:', err);
+        }
+    }
+
+    /** 是否正在恢复桌面图标（恢复期间不触发自动保存） */
+    let _isRestoringIcons = false;
+
+    /**
+     * 从 layout.json 恢复桌面图标
+     */
+    async function restoreDesktopIcons() {
+        if (!desktopApi?.desktopLoadLayout) return;
+
+        try {
+            const result = await desktopApi.desktopLoadLayout();
+            if (!result?.success || !result.data) return;
+
+            // 支持两个字段名：currentDesktopIcons（新）和 desktopIcons（旧兼容）
+            const savedIcons = result.data.currentDesktopIcons || result.data.desktopIcons;
+            if (!Array.isArray(savedIcons) || savedIcons.length === 0) return;
+
+            console.log(`[Dock] Restoring ${savedIcons.length} desktop icons...`);
+
+            // 标记恢复中，禁止自动保存
+            _isRestoringIcons = true;
+
+            // 清空当前桌面图标状态
+            state.desktopIcons = [];
+
+            // 清除画布上现有的桌面图标 DOM
+            const canvas = domRefs.canvas;
+            if (canvas) {
+                canvas.querySelectorAll('.desktop-shortcut-icon').forEach(el => el.remove());
+            }
+
+            for (const iconData of savedIcons) {
+                // 使用 _exactPos 标记精确坐标（跳过 createDesktopIcon 内部的偏移调整）
+                iconData._exactPos = true;
+                createDesktopIcon(iconData, iconData.x || 100, iconData.y || 100);
+            }
+
+            _isRestoringIcons = false;
+            console.log(`[Dock] Desktop icons restored: ${state.desktopIcons.length}`);
+        } catch (err) {
+            _isRestoringIcons = false;
+            console.error('[Dock] Restore desktop icons error:', err);
+        }
     }
 
     // ============================================================
@@ -1412,6 +1935,9 @@
         saveDockConfig,
         loadDockConfig,
         createDesktopIcon,
+        applyPosition: applyDockPosition,
+        restoreDesktopIcons,
+        saveDesktopIcons,
     };
 
 })();

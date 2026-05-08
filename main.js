@@ -42,6 +42,8 @@ const ragHandlers = require('./modules/ipc/ragHandlers'); // Import RAG handlers
 // speechRecognizer is now lazy-loaded
 const canvasHandlers = require('./modules/ipc/canvasHandlers'); // Import canvas handlers
 const desktopHandlers = require('./modules/ipc/desktopHandlers'); // Import VCPdesktop handlers
+const desktopRemoteHandlers = require('./modules/ipc/desktopRemoteHandlers'); // Import desktop remote control handlers
+const { PRELOAD_ROLES, resolveProjectPreload } = require('./modules/services/preloadPaths');
 // chokidar is now lazy-loaded
 
 // --- File Watcher ---
@@ -147,7 +149,11 @@ let networkNotesTreeCache = null; // In-memory cache for the network notes
 let cachedModels = []; // Cache for models fetched from VCP server
 const NOTES_MODULE_DIR = path.join(APP_DATA_ROOT_IN_PROJECT, 'Notemodules');
 const isRagObserverOnlyMode = process.argv.includes('--rag-observer-only');
-const isDesktopOnlyMode = process.argv.includes('--desktop-only');
+const isAutoOpenDesktop = process.argv.includes('--desktop-only');
+let audioEngineStopPromise = null;
+let isAudioEngineStopping = false;
+let appQuitCleanupPromise = null;
+let isFinalizingQuit = false;
 
 // --- Audio Engine Management ---
 // Now uses the Rust native audio engine instead of Python
@@ -173,6 +179,9 @@ function startAudioEngine() {
             return;
         }
 
+        audioEngineStopPromise = null;
+        isAudioEngineStopping = false;
+
         const args = ['--port', '63789'];
         audioEngineProcess = spawn(rustBinaryPath, args);
 
@@ -195,13 +204,17 @@ function startAudioEngine() {
         audioEngineProcess.stderr.on('data', (data) => {
             const logLine = data.toString().trim();
             if (logLine && !logLine.includes('GET /state HTTP/1.1')) {
-                console.error(`[AudioEngine STDERR]: ${logLine}`);
+                const logMethod = isAudioEngineStopping ? console.warn : console.error;
+                logMethod(`[AudioEngine STDERR]: ${logLine}`);
             }
         });
 
         audioEngineProcess.on('close', (code) => {
             console.log(`[Main] Audio Engine process exited with code ${code}`);
+            clearTimeout(readyTimeout);
             audioEngineProcess = null;
+            audioEngineStopPromise = null;
+            isAudioEngineStopping = false;
         });
 
         audioEngineProcess.on('error', (err) => {
@@ -212,13 +225,81 @@ function startAudioEngine() {
     });
 }
 
-function stopAudioEngine() {
-    if (audioEngineProcess && !audioEngineProcess.killed) {
-        console.log('[Main] Stopping Rust Audio Engine...');
-        // Send a termination signal. The 'close' event handler on the process
-        // will handle setting audioEngineProcess to null. This prevents a race condition.
-        audioEngineProcess.kill();
+async function stopAudioEngine() {
+    if (!audioEngineProcess || audioEngineProcess.killed) {
+        return;
     }
+
+    if (audioEngineStopPromise) {
+        return audioEngineStopPromise;
+    }
+
+    console.log('[Main] Stopping Rust Audio Engine...');
+    isAudioEngineStopping = true;
+    const processRef = audioEngineProcess;
+    const exitPromise = new Promise((resolve) => {
+        processRef.once('close', () => resolve());
+    });
+
+    audioEngineStopPromise = (async () => {
+        try {
+            const controller = new AbortController();
+            const shutdownTimer = setTimeout(() => controller.abort(), 2000);
+            try {
+                await fetch('http://127.0.0.1:63789/shutdown', {
+                    method: 'POST',
+                    signal: controller.signal
+                });
+            } catch (error) {
+                if (error.name !== 'AbortError') {
+                    console.warn(`[Main] Audio Engine shutdown request failed: ${error.message}`);
+                }
+            } finally {
+                clearTimeout(shutdownTimer);
+            }
+
+            await Promise.race([
+                exitPromise,
+                new Promise((resolve) => setTimeout(resolve, 2500))
+            ]);
+
+            if (audioEngineProcess === processRef && !processRef.killed) {
+                console.warn('[Main] Audio Engine did not exit after graceful shutdown request. Force killing process.');
+                processRef.kill();
+                await Promise.race([
+                    exitPromise,
+                    new Promise((resolve) => setTimeout(resolve, 2000))
+                ]);
+            }
+        } finally {
+            if (audioEngineProcess !== processRef || processRef.killed) {
+                audioEngineStopPromise = null;
+            }
+        }
+    })();
+
+    return audioEngineStopPromise;
+}
+
+async function performQuitCleanup() {
+    if (appQuitCleanupPromise) {
+        return appQuitCleanupPromise;
+    }
+
+    appQuitCleanupPromise = (async () => {
+        if (distributedServer) {
+            console.log('[Main] Stopping distributed server...');
+            try {
+                await distributedServer.stop();
+            } finally {
+                distributedServer = null;
+            }
+        }
+
+        await stopAudioEngine();
+    })();
+
+    return appQuitCleanupPromise;
 }
 
 
@@ -232,7 +313,7 @@ function createWindow() {
         frame: false, // 移除原生窗口框架
         ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
         webPreferences: {
-            preload: path.join(__dirname, 'preload.js'),
+            preload: resolveProjectPreload(__dirname, PRELOAD_ROLES.CHAT),
             contextIsolation: true,    // 恢复: 开启上下文隔离
             nodeIntegration: false,  // 恢复: 关闭Node.js集成在渲染进程
             spellcheck: true, // Enable spellcheck for input fields
@@ -252,15 +333,31 @@ function createWindow() {
         }
     });
 
-    // 当主窗口关闭时，退出整个应用程序
-    // 这将触发 'will-quit' 事件，用于执行所有清理操作
+    // 当主窗口关闭时的处理逻辑：
+    // 1. macOS 上始终隐藏而非关闭
+    // 2. 当桌面窗口存在时，隐藏到托盘而非退出（偷天换日！）
+    // 3. 其他情况正常退出
     mainWindow.on('close', (event) => {
-        // On macOS, closing the window should hide it and keep the app alive.
-        // The 'activate' event will handle re-opening it.
-        if (process.platform === 'darwin' && !app.isQuitting) {
+        if (app.isQuitting) {
+            // 应用正在退出，允许关闭
+            return;
+        }
+
+        // macOS 始终隐藏
+        if (process.platform === 'darwin') {
             event.preventDefault();
             mainWindow.hide();
+            return;
         }
+
+        // Windows/Linux：如果桌面窗口存在，隐藏到托盘
+        const dw = desktopHandlers.getDesktopWindow();
+        if (dw && !dw.isDestroyed()) {
+            event.preventDefault();
+            mainWindow.hide();
+            console.log('[Main] Desktop window active — main window hidden to tray instead of closing.');
+        }
+        // 否则允许正常关闭（触发 closed 事件）
     });
 
     // This will be triggered when the app is quitting, after the window is closed.
@@ -286,6 +383,14 @@ function createWindow() {
         }, 3000); // 3-second delay
 
         mainWindow.show();
+    });
+
+    mainWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
+        console.error('[Main] Main window did-fail-load', errorCode, errorDescription, validatedURL);
+    });
+
+    mainWindow.webContents.on('render-process-gone', (event, details) => {
+        console.error('[Main] Main window render-process-gone', details);
     });
 
     // mainWindow.setMenu(null); // 移除应用程序菜单栏 - 注释掉以启用macOS的标准菜单
@@ -377,6 +482,12 @@ function createTray() {
                 void toggleRagObserverVisibility();
             }
         },
+        {
+            label: '打开 VCP 桌面',
+            click: () => {
+                desktopHandlers.openDesktopWindow();
+            }
+        },
         { type: 'separator' },
         {
             label: '退出',
@@ -419,7 +530,7 @@ if (!gotTheLock) {
 } else {
     app.on('second-instance', async (event, commandLine, workingDirectory) => {
         const wantsRagOnly = commandLine.includes('--rag-observer-only');
-        const wantsDesktopOnly = commandLine.includes('--desktop-only');
+        const wantsDesktop = commandLine.includes('--desktop-only');
 
         // 如果第二实例请求的是 RAG 独立模式，则直接打开/聚焦 RAG 窗口
         if (wantsRagOnly) {
@@ -427,9 +538,14 @@ if (!gotTheLock) {
             return;
         }
 
-        // 如果第二实例请求的是 Desktop 独立模式，则直接打开/聚焦桌面窗口
-        if (wantsDesktopOnly) {
+        // 如果第二实例带 --desktop-only 参数，打开/聚焦桌面窗口
+        if (wantsDesktop) {
             await desktopHandlers.openDesktopWindow();
+            // 同时确保主窗口也显示出来
+            if (mainWindow && !mainWindow.isDestroyed()) {
+                if (!mainWindow.isVisible()) mainWindow.show();
+                mainWindow.focus();
+            }
             return;
         }
 
@@ -515,27 +631,8 @@ if (!gotTheLock) {
             return;
         }
 
-        // VCPdesktop 独立模式：不创建主窗口，仅初始化桌面所需 IPC 并直接打开桌面画布窗口
-        if (isDesktopOnlyMode) {
-            console.log('[Main] Starting in Desktop only mode.');
-            windowHandlers.initialize(mainWindow, openChildWindows);
-            themeHandlers.initialize({ mainWindow, openChildWindows, projectRoot: PROJECT_ROOT, APP_DATA_ROOT_IN_PROJECT, settingsManager: appSettingsManager });
-            desktopHandlers.initialize({ mainWindow, openChildWindows, settingsManager: appSettingsManager });
-            ipcMain.handle('get-platform', () => process.platform);
-
-            createTray();
-
-            // 独立模式也需要注册 DevTools 快捷键
-            globalShortcut.register('Control+Shift+I', () => {
-                const focusedWindow = BrowserWindow.getFocusedWindow();
-                if (focusedWindow && focusedWindow.webContents && !focusedWindow.webContents.isDestroyed()) {
-                    focusedWindow.webContents.toggleDevTools();
-                }
-            });
-
-            await desktopHandlers.openDesktopWindow();
-            return;
-        }
+        // 注意：原 desktop-only 模式已移除。--desktop-only 参数现在仅作为
+        // "启动后自动打开桌面窗口"的标志，所有 IPC 始终完整初始化。
 
         // Function to fetch and cache models from the VCP server
         async function fetchAndCacheModels() {
@@ -742,13 +839,25 @@ if (!gotTheLock) {
         });
 
         // IPC handler to trigger a refresh of the model list
-        ipcMain.on('refresh-models', async () => {
+        ipcMain.handle('refresh-models', async (event) => {
             console.log('[Main] Received refresh-models request. Re-fetching models...');
             await fetchAndCacheModels();
-            // Optionally, notify the renderer that models have been updated
-            if (mainWindow && !mainWindow.isDestroyed()) {
+
+            const result = {
+                success: Array.isArray(cachedModels) && cachedModels.length > 0,
+                models: cachedModels,
+                count: Array.isArray(cachedModels) ? cachedModels.length : 0
+            };
+
+            if (event?.sender && !event.sender.isDestroyed()) {
+                event.sender.send('models-updated', cachedModels);
+            }
+
+            if (mainWindow && !mainWindow.isDestroyed() && event?.sender !== mainWindow.webContents) {
                 mainWindow.webContents.send('models-updated', cachedModels);
             }
+
+            return result;
         });
 
 
@@ -794,7 +903,7 @@ if (!gotTheLock) {
                 ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
                 modal: false,
                 webPreferences: {
-                    preload: path.join(__dirname, 'preload.js'),
+                    preload: resolveProjectPreload(__dirname, PRELOAD_ROLES.UTILITY),
                     contextIsolation: true,
                     nodeIntegration: false,
                     devTools: true
@@ -938,7 +1047,7 @@ if (!gotTheLock) {
             }
             return { success: false, error: 'File watcher not initialized.' };
         });
-        sovitsHandlers.initialize(mainWindow); // Initialize SovitsTTS handlers
+        sovitsHandlers.initialize(mainWindow, appSettingsManager); // Initialize SovitsTTS handlers
         musicHandlers.initialize({ mainWindow, openChildWindows, APP_DATA_ROOT_IN_PROJECT, startAudioEngine, stopAudioEngine });
         diceHandlers.initialize({ projectRoot: PROJECT_ROOT });
         themeHandlers.initialize({ mainWindow, openChildWindows, projectRoot: PROJECT_ROOT, APP_DATA_ROOT_IN_PROJECT, settingsManager: appSettingsManager });
@@ -946,6 +1055,7 @@ if (!gotTheLock) {
         emoticonHandlers.setupEmoticonHandlers();
         canvasHandlers.initialize({ mainWindow, openChildWindows, CANVAS_CACHE_DIR });
         desktopHandlers.initialize({ mainWindow, openChildWindows, settingsManager: appSettingsManager });
+        desktopRemoteHandlers.initialize({ mainWindow });
         promptHandlers.initialize({ AGENT_DIR, APP_DATA_ROOT_IN_PROJECT });
 
         ipcMain.on('minimize-to-tray', () => {
@@ -969,16 +1079,17 @@ if (!gotTheLock) {
                         rendererProcess: mainWindow.webContents, // Pass the renderer process object
                         handleMusicControl: musicHandlers.handleMusicControl, // Inject the music control handler
                         handleDiceControl: diceHandlers.handleDiceControl, // Inject the dice control handler
-                        handleCanvasControl: handleCanvasControl, // Inject the canvas control handler
-                        handleFlowlockControl: handleFlowlockControl, // Inject the flowlock control handler
-                        handleDesktopRemoteControl: handleDesktopRemoteControl // Inject the desktop remote control handler
+                        handleCanvasControl: desktopRemoteHandlers.handleCanvasControl, // Inject the canvas control handler
+                        handleFlowlockControl: desktopRemoteHandlers.handleFlowlockControl, // Inject the flowlock control handler
+                        handleDesktopRemoteControl: desktopRemoteHandlers.handleDesktopRemoteControl // Inject the desktop remote control handler
                     };
                     distributedServer = new DistributedServer(config);
-                    distributedServer.initialize();
+                    await distributedServer.initialize();
                 } else {
                     console.log('[Main] Distributed server is disabled in settings.');
                 }
             } catch (error) {
+                distributedServer = null;
                 console.error('[Main] Failed to read settings or initialize distributed server:', error);
             }
         })();
@@ -1020,6 +1131,17 @@ if (!gotTheLock) {
         ipcMain.handle('get-platform', () => {
             return process.platform;
         });
+
+        // --- 自动打开桌面窗口 ---
+        // 当使用 --desktop-only 参数启动时，在所有 IPC 初始化完成后自动打开桌面窗口
+        if (isAutoOpenDesktop) {
+            console.log('[Main] --desktop-only flag detected. Auto-opening desktop window after full initialization.');
+            // 延迟打开，确保主窗口已完全就绪
+            setTimeout(async () => {
+                await desktopHandlers.openDesktopWindow();
+                console.log('[Main] Desktop window auto-opened.');
+            }, 1000);
+        }
     });
 
     // --- Python Execution IPC Handler ---
@@ -1067,6 +1189,27 @@ if (!gotTheLock) {
         }
     });
 
+    app.on('before-quit', async (event) => {
+        if (isFinalizingQuit) {
+            return;
+        }
+
+        // 优化：立即隐藏所有窗口提供即时反馈，因为主进程清理（如音频引擎、分布式服务器）可能耗时数秒
+        BrowserWindow.getAllWindows().forEach(w => {
+            if (!w.isDestroyed()) w.hide();
+        });
+
+        event.preventDefault();
+        isFinalizingQuit = true;
+        try {
+            await performQuitCleanup();
+        } catch (error) {
+            console.warn('[Main] Cleanup before quit encountered an issue:', error);
+        } finally {
+            app.quit();
+        }
+    });
+
     app.on('will-quit', () => {
         // 0. Clean up the ready signal file for the native splash screen
         const readyFile = path.join(__dirname, '.vcp_ready');
@@ -1095,18 +1238,12 @@ if (!gotTheLock) {
             clearTimeout(vcpLogReconnectInterval);
         }
 
-        // 5. Stop the distributed server
-        if (distributedServer) {
-            console.log('[Main] Stopping distributed server...');
-            distributedServer.stop();
-            distributedServer = null;
-        }
+        // 5. Distributed server cleanup is handled in before-quit.
 
         // 6. Stop the dice server
         diceHandlers.stopDiceServer();
 
-        // 7. Stop the Python Audio Engine
-        stopAudioEngine();
+        // 7. Audio engine cleanup is handled in before-quit.
 
         // 8. 强制销毁所有窗口
         console.log('[Main] Destroying all open windows...');
@@ -1250,7 +1387,7 @@ ipcMain.on('open-voice-chat-window', (event, { agentId }) => {
         ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
         title: '语音聊天',
         webPreferences: {
-            preload: path.join(__dirname, 'preload.js'),
+            preload: resolveProjectPreload(__dirname, PRELOAD_ROLES.CHAT),
             contextIsolation: true,
             nodeIntegration: false,
         },
@@ -1259,12 +1396,15 @@ ipcMain.on('open-voice-chat-window', (event, { agentId }) => {
         show: false,
     });
 
+    const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    voiceChatWindow.webContents.once('did-finish-load', () => {
+        voiceChatWindow.webContents.send('voice-chat-data', { agentId, theme });
+    });
+    
     voiceChatWindow.loadFile(path.join(__dirname, 'Voicechatmodules/voicechat.html'));
 
     voiceChatWindow.once('ready-to-show', () => {
-        const theme = nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
         voiceChatWindow.show();
-        voiceChatWindow.webContents.send('voice-chat-data', { agentId, theme });
     });
 
     openChildWindows.push(voiceChatWindow);
@@ -1278,16 +1418,27 @@ ipcMain.on('open-voice-chat-window', (event, { agentId }) => {
 });
 
 // --- Speech Recognition IPC Handlers ---
-ipcMain.on('start-speech-recognition', (event) => {
+ipcMain.on('start-speech-recognition', async (event) => {
     const voiceChatWindow = openChildWindows.find(win => win.webContents === event.sender);
     if (!voiceChatWindow) return;
+
+    let speechConfig = {};
+    try {
+        const settings = await appSettingsManager.readSettings();
+        speechConfig = {
+            browserPath: settings?.speechRecognizerBrowserPath || '',
+            recognizerPagePath: settings?.speechRecognizerPagePath || 'Voicechatmodules/recognizer.html'
+        };
+    } catch (error) {
+        console.warn('[Main] Failed to read speech recognition settings, using defaults:', error.message);
+    }
 
     const speechRecognizer = require('./modules/speechRecognizer');
     speechRecognizer.start((text) => {
         if (voiceChatWindow && !voiceChatWindow.isDestroyed()) {
             voiceChatWindow.webContents.send('speech-recognition-result', text);
         }
-    });
+    }, speechConfig);
 });
 
 ipcMain.on('stop-speech-recognition', () => {
@@ -1329,24 +1480,6 @@ ipcMain.handle('export-topic-as-markdown', async (event, exportData) => {
     }
 });
 
-// --- Canvas Control Handler (for Distributed Server) ---
-async function handleCanvasControl(filePath) {
-    try {
-        if (!filePath) {
-            throw new Error('No filePath provided for canvas control.');
-        }
-
-        // The updated createCanvasWindow now handles both opening the window
-        // and loading the specific file, or focusing and loading if already open.
-        await canvasHandlers.createCanvasWindow(filePath);
-
-        return { status: 'success', message: 'Canvas window command processed.' };
-    } catch (error) {
-        console.error('[Main] handleCanvasControl error:', error);
-        return { status: 'error', message: error.message };
-    }
-}
-
 // --- Group Chat Interrupt Handler ---
 ipcMain.handle('interrupt-group-request', (event, messageId) => {
     console.log(`[Main] Received interrupt-group-request for messageId: ${messageId}`);
@@ -1358,360 +1491,6 @@ ipcMain.handle('interrupt-group-request', (event, messageId) => {
     }
 });
 
-// --- Desktop Remote Control Handler (for Distributed Server) ---
-async function handleDesktopRemoteControl(commandPayload) {
-    try {
-        const { command } = commandPayload;
-        console.log(`[Main] handleDesktopRemoteControl received command: ${command}`, commandPayload);
-
-        const desktopWin = desktopHandlers.getDesktopWindow();
-
-        if (command === 'SetWallpaper') {
-            const { wallpaperSource } = commandPayload;
-            if (!wallpaperSource) {
-                throw new Error('wallpaperSource parameter is required for SetWallpaper.');
-            }
-
-            // Detect if the source is HTML content (starts with <!DOCTYPE or <html)
-            const trimmedSource = wallpaperSource.trim();
-            const isHtmlContent = /^<!DOCTYPE|^<html/i.test(trimmedSource);
-
-            let wallpaperConfig;
-            const typeLabels = { image: '🖼️ 图片', video: '🎬 视频', html: '🌐 HTML动态' };
-
-            if (isHtmlContent) {
-                // Save HTML content as a file in AppData/DesktopData/
-                const htmlFileName = `ai_wallpaper_${Date.now()}.html`;
-                const htmlFilePath = path.join(PROJECT_ROOT, 'AppData', 'DesktopData', htmlFileName);
-                await fs.ensureDir(path.join(PROJECT_ROOT, 'AppData', 'DesktopData'));
-                await fs.writeFile(htmlFilePath, wallpaperSource, 'utf-8');
-                const fileUrl = `file:///${htmlFilePath.replace(/\\/g, '/')}`;
-                wallpaperConfig = {
-                    enabled: true,
-                    type: 'html',
-                    source: fileUrl,
-                    filePath: htmlFilePath,
-                    opacity: 1,
-                    blur: 0,
-                    brightness: 1,
-                };
-                console.log(`[Main] HTML wallpaper saved to: ${htmlFilePath}`);
-            } else if (trimmedSource.startsWith('http://') || trimmedSource.startsWith('https://')) {
-                // HTTP/HTTPS URL - detect type from extension
-                const urlPath = new URL(trimmedSource).pathname;
-                const ext = path.extname(urlPath).toLowerCase().replace('.', '');
-                const videoExts = ['mp4', 'webm'];
-                const htmlExts = ['html', 'htm'];
-                let type = 'image'; // default
-                if (videoExts.includes(ext)) type = 'video';
-                else if (htmlExts.includes(ext)) type = 'html';
-
-                wallpaperConfig = {
-                    enabled: true,
-                    type: type,
-                    source: trimmedSource,
-                    filePath: trimmedSource,
-                    opacity: 1,
-                    blur: 0,
-                    brightness: 1,
-                };
-            } else if (trimmedSource.startsWith('file://')) {
-                // Local file URL - detect type from extension
-                const localPath = trimmedSource.replace(/^file:\/\/\/?/, '');
-                const ext = path.extname(localPath).toLowerCase().replace('.', '');
-                const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif'];
-                const videoExts = ['mp4', 'webm'];
-                const htmlExts = ['html', 'htm'];
-                let type = 'image'; // default
-                if (videoExts.includes(ext)) type = 'video';
-                else if (htmlExts.includes(ext)) type = 'html';
-                else if (!imageExts.includes(ext)) type = 'image'; // fallback
-
-                wallpaperConfig = {
-                    enabled: true,
-                    type: type,
-                    source: trimmedSource,
-                    filePath: localPath,
-                    opacity: 1,
-                    blur: 0,
-                    brightness: 1,
-                };
-            } else {
-                throw new Error('wallpaperSource must be an HTTP/HTTPS URL, a file:// URL, or HTML content starting with <!DOCTYPE or <html>.');
-            }
-
-            // Build result in content array format (like FileOperator)
-            const typeLabel = typeLabels[wallpaperConfig.type] || wallpaperConfig.type;
-            let resultMessage;
-
-            // Send wallpaper config to the desktop window via IPC
-            if (desktopWin && !desktopWin.isDestroyed()) {
-                desktopWin.webContents.send('desktop-remote-set-wallpaper', wallpaperConfig);
-                resultMessage = `壁纸已成功推送到桌面。`;
-            } else {
-                // Try to open the desktop window first, then push
-                await desktopHandlers.openDesktopWindow();
-                const newDesktopWin = desktopHandlers.getDesktopWindow();
-                if (newDesktopWin && !newDesktopWin.isDestroyed()) {
-                    setTimeout(() => {
-                        newDesktopWin.webContents.send('desktop-remote-set-wallpaper', wallpaperConfig);
-                    }, 2000);
-                    resultMessage = `桌面窗口已自动打开，壁纸已推送。`;
-                } else {
-                    throw new Error('无法打开桌面窗口来设置壁纸。');
-                }
-            }
-
-            const mdReport = `### 壁纸推送成功\n\n` +
-                `- **类型**: ${typeLabel}\n` +
-                `- **来源**: \`${wallpaperConfig.filePath || wallpaperConfig.source}\`\n` +
-                `- **状态**: ${resultMessage}`;
-
-            return {
-                status: 'success',
-                result: {
-                    content: [{ type: 'text', text: mdReport }]
-                }
-            };
-
-        } else if (command === 'QueryDesktop') {
-            // Query desktop widgets and icons
-            if (!desktopWin || desktopWin.isDestroyed()) {
-                const mdReport = `### 桌面状态报告\n\n` +
-                    `**桌面窗口状态**: ❌ 未打开\n\n` +
-                    `桌面画布窗口当前未启动，无法查询挂件和图标信息。`;
-                return {
-                    status: 'success',
-                    result: {
-                        content: [{ type: 'text', text: mdReport }]
-                    }
-                };
-            }
-
-            // Use a promise-based IPC pattern to get data from renderer
-            return new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                    ipcMain.removeListener('desktop-remote-query-response', responseHandler);
-                    reject(new Error('查询桌面状态超时。'));
-                }, 5000);
-
-                const responseHandler = (event, responseData) => {
-                    clearTimeout(timeout);
-                    ipcMain.removeListener('desktop-remote-query-response', responseHandler);
-
-                    if (responseData.success) {
-                        const widgets = responseData.widgets || [];
-                        const icons = responseData.icons || [];
-
-                        // Build Markdown report (like FileOperator's ListDirectory)
-                        let mdReport = `### 桌面状态报告\n\n**桌面窗口状态**: ✅ 已打开\n\n`;
-
-                        // Widgets table
-                        mdReport += `#### 活跃挂件 (${widgets.length}个)\n\n`;
-                        if (widgets.length === 0) {
-                            mdReport += `*桌面上没有活跃的挂件。*\n\n`;
-                        } else {
-                            mdReport += `| 挂件ID | 收藏状态 | 收藏名 | 持久化目录 |\n|---|---|---|---|\n`;
-                            for (const w of widgets) {
-                                if (w.savedName) {
-                                    mdReport += `| \`${w.id}\` | ⭐ 已收藏 | ${w.savedName} | \`${w.savedDir}\` |\n`;
-                                } else {
-                                    mdReport += `| \`${w.id}\` | 未收藏 | - | - |\n`;
-                                }
-                            }
-                            mdReport += `\n`;
-                        }
-
-                        // Icons list
-                        mdReport += `#### 桌面图标 (${icons.length}个)\n\n`;
-                        if (icons.length === 0) {
-                            mdReport += `*桌面上没有快捷方式图标。*\n`;
-                        } else {
-                            for (const iconName of icons) {
-                                mdReport += `- ${iconName}\n`;
-                            }
-                        }
-
-                        resolve({
-                            status: 'success',
-                            result: {
-                                content: [{ type: 'text', text: mdReport }]
-                            }
-                        });
-                    } else {
-                        reject(new Error(responseData.error || '查询桌面状态失败。'));
-                    }
-                };
-
-                ipcMain.on('desktop-remote-query-response', responseHandler);
-                desktopWin.webContents.send('desktop-remote-query');
-            });
-
-        } else if (command === 'ViewWidgetSource') {
-            // View widget HTML source code
-            const { widgetId } = commandPayload;
-            if (!widgetId) {
-                throw new Error('widgetId parameter is required for ViewWidgetSource.');
-            }
-
-            if (!desktopWin || desktopWin.isDestroyed()) {
-                throw new Error('桌面窗口未打开，无法查看挂件源码。');
-            }
-
-            // Use a promise-based IPC pattern to get data from renderer
-            return new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                    ipcMain.removeListener('desktop-remote-view-source-response', responseHandler);
-                    reject(new Error('查看挂件源码超时。'));
-                }, 5000);
-
-                const responseHandler = (event, responseData) => {
-                    clearTimeout(timeout);
-                    ipcMain.removeListener('desktop-remote-view-source-response', responseHandler);
-
-                    if (responseData.success) {
-                        const htmlSource = responseData.html || '';
-                        const savedName = responseData.savedName || null;
-                        const savedId = responseData.savedId || null;
-
-                        let mdReport = `### 挂件源码: \`${widgetId}\`\n\n`;
-                        if (savedName) {
-                            mdReport += `- **收藏名**: ${savedName}\n`;
-                            mdReport += `- **收藏ID**: \`${savedId}\`\n\n`;
-                        }
-                        mdReport += `**HTML内容** (${htmlSource.length} 字符):\n\n\`\`\`html\n${htmlSource}\n\`\`\``;
-
-                        resolve({
-                            status: 'success',
-                            result: {
-                                content: [
-                                    { type: 'text', text: mdReport }
-                                ]
-                            }
-                        });
-                    } else {
-                        reject(new Error(responseData.error || '查看挂件源码失败。'));
-                    }
-                };
-
-                ipcMain.on('desktop-remote-view-source-response', responseHandler);
-                desktopWin.webContents.send('desktop-remote-view-source', { widgetId });
-            });
-
-        } else {
-            throw new Error(`未知的桌面控制命令: ${command}`);
-        }
-    } catch (error) {
-        console.error('[Main] handleDesktopRemoteControl error:', error);
-        return { status: 'error', message: error.message };
-    }
-}
-
-// --- Flowlock Control Handler (for Distributed Server) ---
-async function handleFlowlockControl(commandPayload) {
-    try {
-        const { command, agentId, topicId, prompt, promptSource, target, oldText, newText } = commandPayload;
-
-        console.log(`[Main] handleFlowlockControl received command: ${command}`, commandPayload);
-
-        if (!mainWindow || mainWindow.isDestroyed()) {
-            throw new Error('Main window is not available.');
-        }
-
-        // For 'get' and 'status' commands, we need to wait for a response from renderer
-        if (command === 'get' || command === 'status') {
-            return new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                    reject(new Error(`${command === 'get' ? '获取输入框内容' : '获取心流锁状态'}超时`));
-                }, 5000); // 5 second timeout
-
-                // Set up one-time listener for the response
-                const responseHandler = (event, responseData) => {
-                    clearTimeout(timeout);
-                    ipcMain.removeListener('flowlock-response', responseHandler);
-
-                    if (responseData.success) {
-                        if (command === 'get') {
-                            resolve({
-                                status: 'success',
-                                message: `输入框当前内容为: "${responseData.content}"`,
-                                content: responseData.content
-                            });
-                        } else if (command === 'status') {
-                            const statusInfo = responseData.status;
-                            const statusText = statusInfo.isActive
-                                ? `心流锁已启用 (Agent: ${statusInfo.agentId}, Topic: ${statusInfo.topicId}, 处理中: ${statusInfo.isProcessing ? '是' : '否'})`
-                                : '心流锁未启用';
-                            resolve({
-                                status: 'success',
-                                message: statusText,
-                                flowlockStatus: statusInfo
-                            });
-                        }
-                    } else {
-                        reject(new Error(responseData.error || `${command === 'get' ? '获取输入框内容' : '获取心流锁状态'}失败`));
-                    }
-                };
-
-                ipcMain.on('flowlock-response', responseHandler);
-
-                // Send command to renderer
-                mainWindow.webContents.send('flowlock-command', {
-                    command,
-                    agentId,
-                    topicId,
-                    prompt,
-                    promptSource,
-                    target,
-                    oldText,
-                    newText
-                });
-            });
-        }
-
-        // For other commands, send and return immediately
-        mainWindow.webContents.send('flowlock-command', {
-            command,
-            agentId,
-            topicId,
-            prompt,
-            promptSource,
-            target,
-            oldText,
-            newText
-        });
-
-        // Build natural language response for AI
-        let naturalResponse = '';
-        switch (command) {
-            case 'start':
-                naturalResponse = `已为 Agent "${agentId}" 的话题 "${topicId}" 启动心流锁。`;
-                break;
-            case 'stop':
-                naturalResponse = `已停止心流锁。`;
-                break;
-            case 'promptee':
-                naturalResponse = `已设置下次续写提示词为: "${prompt}"`;
-                break;
-            case 'prompter':
-                naturalResponse = `已从来源 "${promptSource}" 获取提示词。`;
-                break;
-            case 'clear':
-                naturalResponse = `已清空输入框中的所有提示词。`;
-                break;
-            case 'remove':
-                naturalResponse = `已从输入框中移除: "${target}"`;
-                break;
-            case 'edit':
-                naturalResponse = `已将 "${oldText}" 编辑为 "${newText}"`;
-                break;
-            default:
-                naturalResponse = `心流锁命令 "${command}" 已执行。`;
-        }
-
-        return { status: 'success', message: naturalResponse };
-    } catch (error) {
-        console.error('[Main] handleFlowlockControl error:', error);
-        return { status: 'error', message: error.message };
-    }
-}
+// --- Desktop Remote Control, Canvas Control, and Flowlock Control handlers ---
+// These have been modularized into modules/ipc/desktopRemoteHandlers.js
+// They are injected into the DistributedServer via desktopRemoteHandlers.handleDesktopRemoteControl, etc.

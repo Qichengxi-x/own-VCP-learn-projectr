@@ -31,19 +31,20 @@
 
 document.addEventListener('DOMContentLoaded', () => {
     const D = window.VCPDesktop;
+    const desktopApi = window.desktopAPI || window.electronAPI;
 
     // 1. 初始化 DOM 引用
     D.initDomRefs();
 
     // 2. 标题栏窗口控制按钮
     document.getElementById('desktop-btn-minimize')?.addEventListener('click', () => {
-        window.electronAPI?.minimizeWindow();
+        desktopApi?.minimizeWindow();
     });
     document.getElementById('desktop-btn-maximize')?.addEventListener('click', () => {
-        window.electronAPI?.maximizeWindow();
+        desktopApi?.maximizeWindow();
     });
     document.getElementById('desktop-btn-close')?.addEventListener('click', () => {
-        window.electronAPI?.closeWindow();
+        desktopApi?.closeWindow();
     });
 
     // 3. 侧栏开关按钮
@@ -85,9 +86,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 500);
     }
 
+    // 5.5.2. 恢复桌面图标（在 Dock 配置加载完成后延迟恢复）
+    // 如果设置了默认预设，applyPreset 会先清除所有桌面图标再恢复预设中的图标，不会冲突
+    if (D.dock && D.dock.restoreDesktopIcons) {
+        setTimeout(() => {
+            D.dock.restoreDesktopIcons();
+        }, 600);
+    }
+
     // 5.6. 初始化全局设置
     if (D.globalSettings) {
-        D.globalSettings.init().then(() => {
+        D.globalSettings._initPromise = D.globalSettings.init().then(() => {
             D.globalSettings.initNumberControls();
         });
     }
@@ -131,6 +140,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     // 应用全局设置（包括自动最大化、窗口置底、加载默认预设等）
     if (D.globalSettings) {
+        if (D.globalSettings._initPromise) {
+            await D.globalSettings._initPromise;
+        }
         await D.globalSettings.applyOnStartup();
+    }
+
+    if (D.styleAutomation?.init) {
+        await D.styleAutomation.init();
     }
 });

@@ -7,6 +7,7 @@ import { handleSaveGlobalSettings } from './global-settings-manager.js';
 // This function will be called from renderer.js to attach all event listeners.
 // It receives a 'deps' object containing all necessary references to elements, state, and functions.
 export function setupEventListeners(deps) {
+    const chatAPI = window.chatAPI || window.electronAPI;
     const {
         // DOM Elements from a future dom-elements.js or passed directly
         chatMessagesDiv, sendMessageBtn, messageInput, attachFileBtn, globalSettingsBtn,
@@ -25,6 +26,28 @@ export function setupEventListeners(deps) {
         getCroppedFile, setCroppedFile, updateAttachmentPreview, filterAgentList,
         addNetworkPathInput
     } = deps;
+
+    const setupAutoHideScrollbar = (container, hideDelayMs = 700) => {
+        if (!container) return;
+        if (container.dataset.autoHideScrollbarBound === 'true') return;
+
+        let hideTimer = null;
+        const showScrollingState = () => {
+            container.classList.add('is-scrolling');
+            if (hideTimer) clearTimeout(hideTimer);
+            hideTimer = setTimeout(() => {
+                container.classList.remove('is-scrolling');
+                hideTimer = null;
+            }, hideDelayMs);
+        };
+
+        container.addEventListener('scroll', showScrollingState, { passive: true });
+        container.dataset.autoHideScrollbarBound = 'true';
+    };
+
+    setupAutoHideScrollbar(document.querySelector('#tabContentAgents .sidebar-list-scroll'));
+    setupAutoHideScrollbar(document.querySelector('#tabContentTopics .sidebar-list-scroll'));
+    setupAutoHideScrollbar(chatMessagesDiv?.closest('.chat-messages-container'), 1500);
 
     // --- Keyboard Shortcut Handlers ---
 
@@ -125,7 +148,7 @@ export function setupEventListeners(deps) {
                 return;
             }
 
-            const result = await window.electronAPI.exportTopicAsMarkdown({
+            const result = await chatAPI.exportTopicAsMarkdown({
                 topicName: topicName,
                 markdownContent: markdownContent
             });
@@ -279,7 +302,7 @@ export function setupEventListeners(deps) {
                 isGroupMessage: false
             };
 
-            const vcpResponse = await window.electronAPI.sendToVCP(
+            const vcpResponse = await chatAPI.sendToVCP(
                 globalSettings.vcpServerUrl,
                 globalSettings.vcpApiKey,
                 messagesForVCP,
@@ -314,11 +337,11 @@ export function setupEventListeners(deps) {
                         id: response.id || `regen_nonstream_${Date.now()}`
                     };
 
-                    const historyForSave = await window.electronAPI.getChatHistory(context.agentId, context.topicId);
+                    const historyForSave = await chatAPI.getChatHistory(context.agentId, context.topicId);
                     if (historyForSave && !historyForSave.error) {
                         const finalHistory = historyForSave.filter(msg => msg.id !== thinkingMessage.id && !msg.isThinking);
                         finalHistory.push(assistantMessage);
-                        await window.electronAPI.saveChatHistory(context.agentId, context.topicId, finalHistory);
+                        await chatAPI.saveChatHistory(context.agentId, context.topicId, finalHistory);
 
                         if (isForActiveChat) {
                             currentChatHistory.length = 0;
@@ -339,7 +362,7 @@ export function setupEventListeners(deps) {
             if (window.messageRenderer) window.messageRenderer.removeMessageById(thinkingMessage.id);
             if (window.messageRenderer) window.messageRenderer.renderMessage({ role: 'system', content: `错误: ${error.message}`, timestamp: Date.now() });
             if (currentSelectedItem.id && currentTopicId) {
-                await window.electronAPI.saveChatHistory(currentSelectedItem.id, currentTopicId, currentChatHistory.filter(msg => !msg.isThinking));
+                await chatAPI.saveChatHistory(currentSelectedItem.id, currentTopicId, currentChatHistory.filter(msg => !msg.isThinking));
             }
         }
     }
@@ -355,9 +378,9 @@ export function setupEventListeners(deps) {
                 console.log('[UI] Speaking avatar clicked. Requesting TTS stop via sovitsStop.');
                 event.preventDefault();
                 event.stopPropagation();
-                if (window.electronAPI && window.electronAPI.sovitsStop) {
+                if (chatAPI?.sovitsStop) {
                     // This sends the stop request to the main process
-                    window.electronAPI.sovitsStop();
+                    chatAPI.sovitsStop();
                 }
                 return;
             }
@@ -377,8 +400,8 @@ export function setupEventListeners(deps) {
                     return;
                 }
                 if (href.startsWith('http:') || href.startsWith('https:') || href.startsWith('file:') || href.startsWith('magnet:')) {
-                    if (window.electronAPI && window.electronAPI.sendOpenExternalLink) {
-                        window.electronAPI.sendOpenExternalLink(href);
+                    if (chatAPI?.sendOpenExternalLink) {
+                        chatAPI.sendOpenExternalLink(href);
                     } else {
                         console.warn('[Renderer] electronAPI.sendOpenExternalLink is not available.');
                     }
@@ -391,7 +414,13 @@ export function setupEventListeners(deps) {
         console.error('[Renderer] chatMessagesDiv not found during setupEventListeners.');
     }
 
-    sendMessageBtn.addEventListener('click', () => chatManager.handleSendMessage());
+    sendMessageBtn.addEventListener('click', async () => {
+        if (typeof window.handleSendButtonAction === 'function' && sendMessageBtn?.dataset.mode === 'interrupt') {
+            await window.handleSendButtonAction();
+            return;
+        }
+        chatManager.handleSendMessage();
+    });
     messageInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' && !e.shiftKey) {
             e.preventDefault();
@@ -430,7 +459,7 @@ export function setupEventListeners(deps) {
             uiHelperFunctions.showToastNotification("请先选择一个项目和话题以上传附件。", 'error');
             return;
         }
-        const result = await window.electronAPI.selectFilesToSend(currentSelectedItem.id, currentTopicId);
+        const result = await chatAPI.selectFilesToSend(currentSelectedItem.id, currentTopicId);
 
         if (result && result.success && result.attachments && result.attachments.length > 0) {
             result.attachments.forEach(att => {
@@ -486,8 +515,81 @@ export function setupEventListeners(deps) {
 
             // 绑定 Rust 助手配置相关的事件
             setupRustAssistantConfigListeners();
+
+            // 绑定全局设置导航切换
+            setupGlobalSettingsNavigation();
+
+            // continueWritingPrompt 使用 CSS field-sizing: content 自动调整高度，无需 JS 处理
         }
     });
+
+    // 全局设置双栏导航切换
+    function setupGlobalSettingsNavigation() {
+        const navItems = document.querySelectorAll('.settings-nav-item');
+        const sections = document.querySelectorAll('.settings-section');
+        let isAnimating = false;
+
+        navItems.forEach(item => {
+            item.addEventListener('click', () => {
+                // 防止动画过程中重复点击
+                if (isAnimating) return;
+
+                const targetSection = item.dataset.section;
+                const currentActive = document.querySelector('.settings-section.active');
+
+                // 如果点击的是当前已激活的项，不执行任何操作
+                if (currentActive && currentActive.id === `section-${targetSection}`) {
+                    return;
+                }
+
+                isAnimating = true;
+
+                // 更新导航项激活状态
+                navItems.forEach(nav => nav.classList.remove('active'));
+                item.classList.add('active');
+
+                // 获取目标面板
+                const targetPanel = document.getElementById(`section-${targetSection}`);
+                if (!targetPanel) {
+                    isAnimating = false;
+                    return;
+                }
+
+                // 如果有当前激活的面板，先执行退出动画
+                if (currentActive) {
+                    currentActive.classList.add('switching-out');
+                    currentActive.classList.remove('active');
+
+                    // 等待退出动画完成后显示新面板
+                    setTimeout(() => {
+                        currentActive.style.display = 'none';
+                        currentActive.classList.remove('switching-out');
+
+                        // 显示新面板
+                        targetPanel.style.display = 'block';
+                        targetPanel.classList.add('switching-in');
+
+                        // 强制重排以触发动画
+                        void targetPanel.offsetWidth;
+
+                        targetPanel.classList.remove('switching-in');
+                        targetPanel.classList.add('active');
+                        isAnimating = false;
+                    }, 150);
+                } else {
+                    // 没有当前面板，直接显示新面板
+                    targetPanel.style.display = 'block';
+                    targetPanel.classList.add('switching-in');
+
+                    void targetPanel.offsetWidth;
+
+                    targetPanel.classList.remove('switching-in');
+                    targetPanel.classList.add('active');
+                    isAnimating = false;
+                }
+            });
+        });
+    }
 
     function setupUserAvatarListener(input) {
         input.addEventListener('change', (event) => {
@@ -639,12 +741,12 @@ export function setupEventListeners(deps) {
 
     async function loadAndPopulateRustConfig() {
         try {
-            if (!window.electronAPI) {
+            if (!chatAPI) {
                 console.warn('[EventListeners] electronAPI not available, skipping rust config load');
                 return;
             }
 
-            const result = await window.electronAPI.getRustAssistantConfig?.() || {};
+            const result = await chatAPI.getRustAssistantConfig?.() || {};
             if (result.error) {
                 console.warn('[EventListeners] Failed to load rust config:', result.error);
                 return;
@@ -666,8 +768,15 @@ export function setupEventListeners(deps) {
                     result.runtimeThresholds.clipboardCheckIntervalMs !== 500);
 
             const rustEnableCustomThresholdsCheckbox = document.getElementById('rustEnableCustomThresholds');
+            const rustCustomThresholdsPanel = document.getElementById('rustCustomThresholdsPanel');
+            
             if (rustEnableCustomThresholdsCheckbox) {
                 rustEnableCustomThresholdsCheckbox.checked = hasCustomThresholds;
+            }
+            
+            // 根据开关状态更新面板显示
+            if (rustCustomThresholdsPanel) {
+                rustCustomThresholdsPanel.style.display = hasCustomThresholds ? 'block' : 'none';
             }
 
             if (result.runtimeThresholds) {
@@ -686,6 +795,9 @@ export function setupEventListeners(deps) {
 
             // 填充规则选择
             const rustRuleModeSelect = document.getElementById('rustRuleMode');
+            const rustWhitelistPanel = document.getElementById('rustWhitelistPanel');
+            const rustBlacklistPanel = document.getElementById('rustBlacklistPanel');
+            
             let ruleMode = 'none';
             if (result.whitelist && result.whitelist.length > 0) {
                 ruleMode = 'whitelist';
@@ -695,6 +807,12 @@ export function setupEventListeners(deps) {
 
             if (rustRuleModeSelect) {
                 rustRuleModeSelect.value = ruleMode;
+            }
+
+            // 根据规则模式更新面板显示
+            if (rustWhitelistPanel && rustBlacklistPanel) {
+                rustWhitelistPanel.style.display = ruleMode === 'whitelist' ? 'block' : 'none';
+                rustBlacklistPanel.style.display = ruleMode === 'blacklist' ? 'block' : 'none';
             }
 
             // 填充白名单和黑名单
@@ -832,11 +950,22 @@ export function setupEventListeners(deps) {
     }
 
     if (createNewAgentBtn) {
-        createNewAgentBtn.textContent = '创建 Agent';
+        createNewAgentBtn.innerHTML = `
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2 21a8 8 0 0 1 13.292-6"></path>
+                <circle cx="10" cy="8" r="5"></circle>
+                <path d="M19 16v6"></path>
+                <path d="M22 19h-6"></path>
+            </svg>
+            <span class="sidebar-button-label">
+                <span class="sidebar-button-prefix">&#21019;&#24314;</span>
+                <span class="sidebar-button-keyword">Agent</span>
+            </span>
+        `;
         createNewAgentBtn.style.width = 'auto';
         createNewAgentBtn.addEventListener('click', async () => {
             const defaultAgentName = `新Agent_${Date.now()}`;
-            const result = await window.electronAPI.createAgent(defaultAgentName);
+            const result = await chatAPI.createAgent(defaultAgentName);
             if (result.success) {
                 await itemListManager.loadItems();
                 await chatManager.selectItem(result.agentId, 'agent', result.agentName, null, result.config);
@@ -848,7 +977,7 @@ export function setupEventListeners(deps) {
     }
 
     if (createNewGroupBtn) {
-        createNewGroupBtn.style.display = 'inline-block';
+        createNewGroupBtn.style.display = 'inline-flex';
     }
 
     currentItemActionBtn.addEventListener('click', async () => {
@@ -926,7 +1055,7 @@ export function setupEventListeners(deps) {
 
         try {
             // 调用后端 API 创建话题，传入 locked 参数
-            const result = await window.electronAPI.createNewTopicForAgent(
+            const result = await chatAPI.createNewTopicForAgent(
                 currentSelectedItem.id,
                 newTopicName,
                 false, // isBranch
@@ -1006,21 +1135,21 @@ export function setupEventListeners(deps) {
                 const value = parseInt(e.target.value, 10);
                 if (value < 1000) {
                     e.target.value = 1000;
-                    uiHelperFunctions.showToastNotification('九宫格出现延迟不能小于1000ms，已自动调整', 'info');
+                    uiHelperFunctions.showToastNotification('快捷环出现延迟不能小于1000ms，已自动调整', 'info');
                 }
             });
             middleClickAdvancedDelayInput.addEventListener('blur', (e) => {
                 const value = parseInt(e.target.value, 10);
                 if (isNaN(value) || value < 1000) {
                     e.target.value = 1000;
-                    uiHelperFunctions.showToastNotification('九宫格出现延迟不能小于1000ms，已自动调整', 'info');
+                    uiHelperFunctions.showToastNotification('快捷环出现延迟不能小于1000ms，已自动调整', 'info');
                 }
             });
         }
 
         openForumBtn.addEventListener('click', async () => {
-            if (window.electronAPI && window.electronAPI.openForumWindow) {
-                await window.electronAPI.openForumWindow();
+            if (chatAPI?.openForumWindow) {
+                await chatAPI.openForumWindow();
             } else {
                 console.warn('[Renderer] electronAPI.openForumWindow is not available.');
                 uiHelperFunctions.showToastNotification('无法打开论坛：功能不可用。', 'error');
@@ -1030,8 +1159,8 @@ export function setupEventListeners(deps) {
         // 右键点击 - 打开 VCPMemo 中心
         openForumBtn.addEventListener('contextmenu', async (e) => {
             e.preventDefault();
-            if (window.electronAPI && window.electronAPI.openMemoWindow) {
-                await window.electronAPI.openMemoWindow();
+            if (chatAPI?.openMemoWindow) {
+                await chatAPI.openMemoWindow();
             } else {
                 console.warn('[Renderer] electronAPI.openMemoWindow is not available.');
                 uiHelperFunctions.showToastNotification('无法打开 VCPMemo 中心：功能不可用。', 'error');
@@ -1041,8 +1170,8 @@ export function setupEventListeners(deps) {
 
     if (openTranslatorBtn) {
         openTranslatorBtn.addEventListener('click', async () => {
-            if (window.electronAPI && window.electronAPI.openTranslatorWindow) {
-                await window.electronAPI.openTranslatorWindow();
+            if (chatAPI?.openTranslatorWindow) {
+                await chatAPI.openTranslatorWindow();
             } else {
                 console.warn('[Renderer] electronAPI.openTranslatorWindow is not available.');
                 uiHelperFunctions.showToastNotification('无法打开翻译助手：功能不可用。', 'error');
@@ -1052,8 +1181,8 @@ export function setupEventListeners(deps) {
 
     if (openNotesBtn) {
         openNotesBtn.addEventListener('click', async () => {
-            if (window.electronAPI && window.electronAPI.openNotesWindow) {
-                await window.electronAPI.openNotesWindow();
+            if (chatAPI?.openNotesWindow) {
+                await chatAPI.openNotesWindow();
             } else {
                 console.warn('[Renderer] electronAPI.openNotesWindow is not available.');
                 uiHelperFunctions.showToastNotification('无法打开笔记：功能不可用。', 'error');
@@ -1063,18 +1192,18 @@ export function setupEventListeners(deps) {
 
     if (openMusicBtn) {
         openMusicBtn.addEventListener('click', () => {
-            if (window.electron) {
-                window.electron.send('open-music-window');
+            if (chatAPI?.openMusicWindow) {
+                chatAPI.openMusicWindow();
             } else {
-                console.error('Music Player: electron context bridge not found.');
+                console.error('Music Player: electronAPI.openMusicWindow not found.');
             }
         });
     }
 
     if (openCanvasBtn) {
         openCanvasBtn.addEventListener('click', () => {
-            if (window.electronAPI && window.electronAPI.openCanvasWindow) {
-                window.electronAPI.openCanvasWindow();
+            if (chatAPI?.openCanvasWindow) {
+                chatAPI.openCanvasWindow();
             } else {
                 console.error('Canvas: electronAPI.openCanvasWindow not found.');
             }
@@ -1083,20 +1212,20 @@ export function setupEventListeners(deps) {
 
     if (toggleNotificationsBtn && notificationsSidebar) {
         toggleNotificationsBtn.addEventListener('click', () => {
-            window.electronAPI.sendToggleNotificationsSidebar();
+            chatAPI.sendToggleNotificationsSidebar();
         });
 
         toggleNotificationsBtn.addEventListener('contextmenu', (e) => {
             e.preventDefault();
-            if (window.electronAPI && window.electronAPI.openRAGObserverWindow) {
-                window.electronAPI.openRAGObserverWindow();
+            if (chatAPI?.openRAGObserverWindow) {
+                chatAPI.openRAGObserverWindow();
             } else {
                 console.error('electronAPI.openRAGObserverWindow is not defined!');
                 uiHelperFunctions.showToastNotification('功能缺失: preload.js需要更新。', 'error');
             }
         });
 
-        window.electronAPI.onDoToggleNotificationsSidebar(() => {
+        chatAPI.onDoToggleNotificationsSidebar(() => {
             const isActive = notificationsSidebar.classList.toggle('active');
             const mainContent = document.querySelector('.main-content');
             if (mainContent) {
@@ -1116,7 +1245,7 @@ export function setupEventListeners(deps) {
             wasLongPress = false;
             longPressTimer = setTimeout(() => {
                 console.log('[Assistant] Long press detected on toggle button');
-                window.electronAPI.assistantAction('open');
+                chatAPI.assistantAction('open');
                 wasLongPress = true;
                 longPressTimer = null;
             }, 600);
@@ -1142,8 +1271,8 @@ export function setupEventListeners(deps) {
             const globalSettings = refs.globalSettings.get();
             const isActive = toggleAssistantBtn.classList.toggle('active');
             globalSettings.assistantEnabled = isActive;
-            window.electronAPI.toggleSelectionListener(isActive);
-            const result = await window.electronAPI.saveSettings({
+            chatAPI.toggleSelectionListener(isActive);
+            const result = await chatAPI.saveSettings({
                 ...globalSettings,
                 assistantEnabled: isActive
             });
@@ -1175,8 +1304,8 @@ export function setupEventListeners(deps) {
                 globalSettings.sidebarActive = isActive;
 
                 // 异步保存设置
-                if (window.electronAPI && window.electronAPI.saveSettings) {
-                    window.electronAPI.saveSettings(globalSettings).then(result => {
+                if (chatAPI?.saveSettings) {
+                    chatAPI.saveSettings(globalSettings).then(result => {
                         if (!result.success) {
                             console.error('保存侧边栏状态失败:', result.error);
                         }
@@ -1208,7 +1337,7 @@ export function setupEventListeners(deps) {
 
             try {
                 console.log(`[VoiceChat] Opening voice chat for agent: ${currentSelectedItem.id}`);
-                await window.electronAPI.openVoiceChatWindow({
+                await chatAPI.openVoiceChatWindow({
                     agentId: currentSelectedItem.id
                 });
             } catch (error) {
@@ -1225,7 +1354,7 @@ export function setupEventListeners(deps) {
 
     if (minimizeToTrayBtn) {
         minimizeToTrayBtn.addEventListener('click', () => {
-            window.electronAPI.minimizeToTray();
+            chatAPI.minimizeToTray();
         });
     }
 
@@ -1300,8 +1429,8 @@ export function setupEventListeners(deps) {
     });
 
     // 监听来自主进程的全局快捷键触发的创建未锁定话题事件
-    if (window.electronAPI && window.electronAPI.onCreateUnlockedTopic) {
-        window.electronAPI.onCreateUnlockedTopic(() => {
+    if (chatAPI?.onCreateUnlockedTopic) {
+        chatAPI.onCreateUnlockedTopic(() => {
             console.log('[快捷键] 收到来自主进程的创建未锁定话题请求');
             const currentSelectedItem = refs.currentSelectedItem.get();
             if (!currentSelectedItem.id) {

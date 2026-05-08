@@ -238,12 +238,31 @@ class ContextSanitizer {
     }
 
     /**
+     * 检查内容是否包含原始 VCP 特殊块，避免进入 HTML -> Markdown 后被额外转义。
+     * @param {string} content - 要检查的内容
+     * @returns {boolean} - 是否包含需要原样保留的 VCP 特殊块
+     */
+    containsRawVcpBlocks(content) {
+        if (typeof content !== 'string') return false;
+
+        return (
+            (content.includes('<<<[TOOL_REQUEST]>>>') && content.includes('<<<[END_TOOL_REQUEST]>>>')) ||
+            (content.includes('<<<DailyNoteStart>>>') && content.includes('<<<DailyNoteEnd>>>'))
+        );
+    }
+
+    /**
      * 净化单条消息内容：HTML -> Markdown
      * @param {string} content - 原始内容
      * @returns {string} - 净化后的内容
      */
     sanitizeContent(content, keepThoughtChains = false) {
         if (typeof content !== 'string' || !content.trim()) {
+            return content;
+        }
+
+        // 🔴 对原始工具调用块 / DailyNote 块做直通保护，避免被 Markdown 转义污染
+        if (this.containsRawVcpBlocks(content)) {
             return content;
         }
 
@@ -337,15 +356,13 @@ class ContextSanitizer {
                 return msg; // 不需要处理，直接返回
             }
 
-            // 需要净化的消息
-            const sanitizedMsg = { ...msg };
-
             // 处理 content 字段
-            if (typeof sanitizedMsg.content === 'string') {
-                sanitizedMsg.content = this.sanitizeContent(sanitizedMsg.content, keepThoughtChains);
-            } else if (Array.isArray(sanitizedMsg.content)) {
+            let processedContent = msg.content;
+            if (typeof processedContent === 'string') {
+                processedContent = this.sanitizeContent(processedContent, keepThoughtChains);
+            } else if (Array.isArray(processedContent)) {
                 // 处理多模态内容（content 是数组的情况）
-                sanitizedMsg.content = sanitizedMsg.content.map(part => {
+                processedContent = processedContent.map(part => {
                     if (part.type === 'text' && typeof part.text === 'string') {
                         return {
                             ...part,
@@ -355,6 +372,15 @@ class ContextSanitizer {
                     return part; // 其他类型（如 image_url）保持不变
                 });
             }
+
+            // 🛡️ 严格脱敏：只构建包含必须字段的新对象
+            const sanitizedMsg = {
+                role: msg.role,
+                content: processedContent
+            };
+            if (msg.name) sanitizedMsg.name = msg.name;
+            if (msg.tool_calls) sanitizedMsg.tool_calls = msg.tool_calls;
+            if (msg.tool_call_id) sanitizedMsg.tool_call_id = msg.tool_call_id;
 
             return sanitizedMsg;
         });

@@ -7,6 +7,8 @@
 
 (function () {
     const { state, CONSTANTS, domRefs, drag, zIndex } = window.VCPDesktop;
+    const removingWidgetIds = new Set();
+    const REMOVE_FALLBACK_MS = 450;
 
     // ============================================================
     // 挂件创建
@@ -19,6 +21,11 @@
      * @returns {object} widgetData
      */
     function createWidget(widgetId, options = {}) {
+        if (removingWidgetIds.has(widgetId)) {
+            console.warn(`[Desktop] Widget ${widgetId} is being removed, skipping recreation.`);
+            return null;
+        }
+
         if (state.widgets.has(widgetId)) {
             console.log(`[Desktop] Widget ${widgetId} already exists, reusing.`);
             return state.widgets.get(widgetId);
@@ -54,6 +61,8 @@
         closeBtn.title = '关闭挂件';
         closeBtn.addEventListener('click', (e) => {
             e.stopPropagation();
+            // 锁定状态下禁止关闭挂件
+            if (state.desktopLocked) return;
             removeWidget(widgetId);
         });
         widget.appendChild(closeBtn);
@@ -103,8 +112,9 @@
             }
         });
 
-        // 点击提升层级
+        // 点击提升层级（锁定状态下不改变层级）
         widget.addEventListener('mousedown', () => {
+            if (state.desktopLocked) return;
             zIndex.bringToFront(widgetId);
         });
 
@@ -118,6 +128,9 @@
             savedName: null,
             savedId: null,
             _resizeObserver: null,
+            _intervals: [],
+            _timeouts: [],
+            _windowListeners: [],
         };
 
         // 监听 Shadow DOM 内容变化，自动调整尺寸
@@ -139,13 +152,25 @@
      * @param {string} fullContent - HTML 内容
      */
     function appendWidgetContent(widgetId, fullContent) {
+        if (removingWidgetIds.has(widgetId)) {
+            console.warn(`[Desktop] Widget ${widgetId} is being removed, skipping content append.`);
+            return;
+        }
+
         let widgetData = state.widgets.get(widgetId);
         if (!widgetData) {
+            // 并发情况下，如果 createWidget 还没来得及把 widget 放入 state.widgets，
+            // 这里可能会重复创建。虽然 createWidget 内部有检查，但为了保险，
+            // 我们在这里也做一次检查，或者确保 createWidget 是同步完成 state 写入的。
             widgetData = createWidget(widgetId, {
                 x: 100 + Math.random() * 200,
                 y: 100 + Math.random() * 200,
             });
+            if (!widgetData) return;
         }
+
+        // 如果内容没有变化，跳过重复渲染，减少并发时的 DOM 压力
+        if (widgetData.contentBuffer === fullContent) return;
 
         widgetData.contentBuffer = fullContent;
         widgetData.contentContainer.innerHTML = fullContent;
@@ -186,6 +211,8 @@
      * @param {string} widgetId
      */
     function finalizeWidget(widgetId) {
+        if (removingWidgetIds.has(widgetId)) return;
+
         const widgetData = state.widgets.get(widgetId);
         if (!widgetData) return;
 
@@ -206,8 +233,12 @@
      * @param {string} widgetId
      */
     function removeWidget(widgetId) {
+        if (removingWidgetIds.has(widgetId)) return;
+
         const widgetData = state.widgets.get(widgetId);
         if (!widgetData) return;
+        removingWidgetIds.add(widgetId);
+        widgetData.isRemoving = true;
 
         // 断开内容观察器，防止内存泄漏
         if (widgetData._resizeObserver) {
@@ -215,19 +246,58 @@
             widgetData._resizeObserver = null;
         }
 
-        widgetData.element.classList.add('removing');
-        widgetData.element.addEventListener('animationend', () => {
-            widgetData.element.remove();
-            state.widgets.delete(widgetId);
-            console.log(`[Desktop] Widget removed: ${widgetId}`);
-        }, { once: true });
+        // 清理沙盒内建立的定时器和全局事件监听，防止内存泄漏
+        if (widgetData._intervals) {
+            widgetData._intervals.forEach(id => clearInterval(id));
+            widgetData._intervals = [];
+        }
+        if (widgetData._timeouts) {
+            widgetData._timeouts.forEach(id => clearTimeout(id));
+            widgetData._timeouts = [];
+        }
+        if (widgetData._windowListeners) {
+            widgetData._windowListeners.forEach(l => window.removeEventListener(l.type, l.listener, l.options));
+            widgetData._windowListeners = [];
+        }
+
+        state.widgets.delete(widgetId);
+
+        let finalized = false;
+        let fallbackTimerId = null;
+        const widgetElement = widgetData.element;
+
+        const finalizeRemove = (reason) => {
+            if (finalized) return;
+            finalized = true;
+
+            if (fallbackTimerId) {
+                clearTimeout(fallbackTimerId);
+                fallbackTimerId = null;
+            }
+
+            widgetElement.removeEventListener('animationend', onAnimationEnd);
+            widgetElement.remove();
+            removingWidgetIds.delete(widgetId);
+            console.log(`[Desktop] Widget removed: ${widgetId} (${reason})`);
+        };
+
+        const onAnimationEnd = (event) => {
+            if (event.target !== widgetElement) return;
+            if (event.animationName && event.animationName !== 'desktop-widget-remove') return;
+            finalizeRemove('animationend');
+        };
+
+        widgetElement.classList.remove('entering');
+        widgetElement.classList.add('removing');
+        widgetElement.addEventListener('animationend', onAnimationEnd);
+        fallbackTimerId = setTimeout(() => finalizeRemove('timeout'), REMOVE_FALLBACK_MS);
     }
 
     /**
      * 清除所有挂件
      */
     function clearAllWidgets() {
-        state.widgets.forEach((_, id) => removeWidget(id));
+        Array.from(state.widgets.keys()).forEach((id) => removeWidget(id));
     }
 
     // ============================================================
@@ -239,6 +309,26 @@
      * @param {object} widgetData
      */
     function autoResizeWidget(widgetData) {
+        // 如果挂件标记了固定尺寸，跳过自动调整
+        if (widgetData.fixedSize) return;
+
+        const widgetId = widgetData.element?.dataset?.widgetId;
+        const currentWidth = parseInt(widgetData.element.style.width) || CONSTANTS.AUTO_RESIZE_MIN_W;
+
+        // --- Pretext 优化：如果内容是纯文本或简单 Markdown，尝试预计算高度 ---
+        if (window.pretextBridge && window.pretextBridge.isReady() && widgetData.contentBuffer && widgetId) {
+            // 简单剥离 HTML 标签获取文本内容进行快速估算
+            const plainText = widgetData.contentBuffer.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+            if (plainText.length > 0) {
+                const estimatedHeight = window.pretextBridge.estimateHeight(widgetId, plainText, 'widget', currentWidth);
+                // 如果估算高度与当前高度差异极小，可以考虑跳过后续的 DOM 测量以节省性能
+                const currentHeight = parseInt(widgetData.element.style.height) || 0;
+                if (Math.abs(estimatedHeight - currentHeight) < 2 && !widgetData.isConstructing) {
+                    return; // 高度几乎没变且不是初次构造，跳过昂贵的 DOM 测量
+                }
+            }
+        }
+
         requestAnimationFrame(() => {
             const container = widgetData.contentContainer;
             if (!container) return;
@@ -334,21 +424,103 @@
     }
 
     /**
-     * 处理内联 script 标签，注入 Shadow DOM 安全沙箱
-     * @param {object} widgetData
+     * 生成沙箱包裹代码
+     * 将用户脚本包裹在一个 IIFE 中，覆盖 document 对象指向 Shadow DOM，
+     * 同时暴露 vcpAPI、musicAPI 等安全接口。
+     * @param {string} widgetId - 挂件唯一标识
+     * @param {string} userCode - 用户脚本源代码
+     * @returns {string} 包裹后的代码
      */
-    function processInlineScripts(widgetData) {
-        const scriptElements = widgetData.contentContainer.querySelectorAll('script');
-        scriptElements.forEach(oldScript => {
-            const newScript = document.createElement('script');
-            if (oldScript.src) {
-                newScript.src = oldScript.src;
-            } else {
-                const widgetId = widgetData.element.dataset.widgetId;
-                newScript.textContent = `(function(_realDoc) {
+    function buildSandboxCode(widgetId, userCode) {
+        return `(function(_realDoc, _realWindow) {
                     var _shadowRoot = _realDoc.querySelector('[data-widget-id="${widgetId}"] .desktop-widget-content').shadowRoot;
                     var root = _shadowRoot.querySelector('.widget-inner-content');
                     var widgetId = '${widgetId}';
+                    
+                    var _widgetData = null;
+                    if (_realWindow.VCPDesktop && _realWindow.VCPDesktop.state && _realWindow.VCPDesktop.state.widgets) {
+                        _widgetData = _realWindow.VCPDesktop.state.widgets.get('${widgetId}');
+                    }
+
+                    var _perf = _realWindow.VCPDesktop ? _realWindow.VCPDesktop.performanceManager : null;
+                    var _wrap = function(fn) {
+                        return function() {
+                            if (!_perf || !_perf.active) return fn.apply(this, arguments);
+                            var token = _perf.taskStart(widgetId);
+                            try {
+                                return fn.apply(this, arguments);
+                            } finally {
+                                _perf.taskEnd(token);
+                            }
+                        };
+                    };
+
+                    var setInterval = function(fn, delay) {
+                        var id = _realWindow.setInterval(_wrap(fn), delay);
+                        if (_widgetData) _widgetData._intervals.push(id);
+                        return id;
+                    };
+                    var clearInterval = function(id) {
+                        _realWindow.clearInterval(id);
+                        if (_widgetData) {
+                            var idx = _widgetData._intervals.indexOf(id);
+                            if (idx > -1) _widgetData._intervals.splice(idx, 1);
+                        }
+                    };
+
+                    var setTimeout = function(fn, delay) {
+                        var id = _realWindow.setTimeout(_wrap(fn), delay);
+                        if (_widgetData) _widgetData._timeouts.push(id);
+                        return id;
+                    };
+                    var clearTimeout = function(id) {
+                        _realWindow.clearTimeout(id);
+                        if (_widgetData) {
+                            var idx = _widgetData._timeouts.indexOf(id);
+                            if (idx > -1) _widgetData._timeouts.splice(idx, 1);
+                        }
+                    };
+
+                    var window = new Proxy(_realWindow, {
+                        get: function(target, prop) {
+                            if (prop === 'addEventListener') {
+                                return function(type, listener, options) {
+                                    var wrapped = _wrap(listener);
+                                    if (_widgetData) _widgetData._windowListeners.push({type, listener: wrapped, options, original: listener});
+                                    return _realWindow.addEventListener(type, wrapped, options);
+                                };
+                            }
+                            if (prop === 'removeEventListener') {
+                                return function(type, listener, options) {
+                                    if (_widgetData) {
+                                        var found = _widgetData._windowListeners.find(l => l.type === type && (l.listener === listener || l.original === listener));
+                                        if (found) {
+                                            _realWindow.removeEventListener(type, found.listener, options);
+                                            _widgetData._windowListeners = _widgetData._windowListeners.filter(l => l !== found);
+                                            return;
+                                        }
+                                    }
+                                    return _realWindow.removeEventListener(type, listener, options);
+                                };
+                            }
+                            if (prop === 'setInterval') return setInterval;
+                            if (prop === 'clearInterval') return clearInterval;
+                            if (prop === 'setTimeout') return setTimeout;
+                            if (prop === 'clearTimeout') return clearTimeout;
+                            
+                            if (prop === 'requestAnimationFrame') {
+                                return function(callback) {
+                                    return _realWindow.requestAnimationFrame(function(timestamp) {
+                                        if (_perf && _perf.active) _perf.recordFrame(widgetId);
+                                        _wrap(callback)(timestamp);
+                                    });
+                                };
+                            }
+                            
+                            var val = target[prop];
+                            return typeof val === 'function' ? val.bind(target) : val;
+                        }
+                    });
                     
                     var document = {
                         querySelector: function(sel) { return root.querySelector(sel) || _shadowRoot.querySelector(sel); },
@@ -357,8 +529,29 @@
                         createElement: _realDoc.createElement.bind(_realDoc),
                         createTextNode: _realDoc.createTextNode.bind(_realDoc),
                         createElementNS: _realDoc.createElementNS.bind(_realDoc),
+                        createRange: _realDoc.createRange.bind(_realDoc),
+                        createComment: _realDoc.createComment.bind(_realDoc),
+                        createDocumentFragment: _realDoc.createDocumentFragment.bind(_realDoc),
+                        addEventListener: function(type, fn, opts) {
+                            var wrapped = _wrap(fn);
+                            if (_widgetData) _widgetData._docListeners = _widgetData._docListeners || [];
+                            if (_widgetData) _widgetData._docListeners.push({type, listener: wrapped, options: opts, original: fn});
+                            root.addEventListener(type, wrapped, opts);
+                        },
+                        removeEventListener: function(type, fn, opts) {
+                            if (_widgetData && _widgetData._docListeners) {
+                                var found = _widgetData._docListeners.find(l => l.type === type && (l.listener === fn || l.original === fn));
+                                if (found) {
+                                    root.removeEventListener(type, found.listener, opts);
+                                    _widgetData._docListeners = _widgetData._docListeners.filter(l => l !== found);
+                                    return;
+                                }
+                            }
+                            root.removeEventListener(type, fn, opts);
+                        },
                         body: root,
                         head: _realDoc.head,
+                        documentElement: root,
                     };
                     
                     var vcpAPI = {
@@ -367,26 +560,165 @@
                         weather: function() { return window.__vcpProxyFetch('/admin_api/weather'); },
                     };
                     
-                    var _electron = window.electron;
+                    var widgetFS = {
+                        saveFile: function(fileName, content, encoding) {
+                            var _savedId = null;
+                            try {
+                                var _wEl = _realDoc.querySelector('[data-widget-id="${widgetId}"]');
+                                if (_wEl) {
+                                    var _wd = window.VCPDesktop.state.widgets.get('${widgetId}');
+                                    if (_wd) _savedId = _wd.savedId;
+                                }
+                            } catch(e) {}
+                            if (!_savedId) return Promise.reject('Widget not saved yet. Save it first via favorites.');
+                            return _musicBridge ? _musicBridge.desktopSaveWidgetFile({
+                                widgetId: _savedId,
+                                fileName: fileName,
+                                content: content,
+                                encoding: encoding || 'utf-8'
+                            }) : Promise.reject('desktop bridge not available');
+                        },
+                        loadFile: function(fileName) {
+                            var _savedId = null;
+                            try {
+                                var _wd = window.VCPDesktop.state.widgets.get('${widgetId}');
+                                if (_wd) _savedId = _wd.savedId;
+                            } catch(e) {}
+                            if (!_savedId) return Promise.reject('Widget not saved yet.');
+                            return _musicBridge ? _musicBridge.desktopLoadWidgetFile({
+                                widgetId: _savedId,
+                                fileName: fileName
+                            }) : Promise.reject('desktop bridge not available');
+                        },
+                        listFiles: function() {
+                            var _savedId = null;
+                            try {
+                                var _wd = window.VCPDesktop.state.widgets.get('${widgetId}');
+                                if (_wd) _savedId = _wd.savedId;
+                            } catch(e) {}
+                            if (!_savedId) return Promise.reject('Widget not saved yet.');
+                            return _musicBridge ? _musicBridge.desktopListWidgetFiles(_savedId) : Promise.reject('desktop bridge not available');
+                        },
+                    };
+                    
+                    var _musicBridge = window.desktopAPI || window.electronAPI;
                     var musicAPI = {
-                        play: function() { return _electron ? _electron.invoke('music-play') : Promise.reject('electron not available'); },
-                        pause: function() { return _electron ? _electron.invoke('music-pause') : Promise.reject('electron not available'); },
+                        play: function() { return _musicBridge && _musicBridge.musicPlay ? _musicBridge.musicPlay() : Promise.reject('music bridge not available'); },
+                        pause: function() { return _musicBridge && _musicBridge.musicPause ? _musicBridge.musicPause() : Promise.reject('music bridge not available'); },
                         getState: function() {
-                            if (!_electron) return Promise.reject('electron not available');
-                            return _electron.invoke('music-get-state').then(function(r) {
+                            if (!_musicBridge || !_musicBridge.getMusicState) return Promise.reject('music bridge not available');
+                            return _musicBridge.getMusicState().then(function(r) {
                                 return (r && r.state) ? r.state : r;
                             });
                         },
-                        setVolume: function(v) { return _electron ? _electron.invoke('music-set-volume', v) : Promise.reject('electron not available'); },
-                        seek: function(pos) { return _electron ? _electron.invoke('music-seek', pos) : Promise.reject('electron not available'); },
-                        send: function(channel, data) { if (_electron) _electron.send(channel, data); },
+                        setVolume: function(v) { return _musicBridge && _musicBridge.setMusicVolume ? _musicBridge.setMusicVolume(v) : Promise.reject('music bridge not available'); },
+                        seek: function(pos) { return _musicBridge && _musicBridge.seekMusic ? _musicBridge.seekMusic(pos) : Promise.reject('music bridge not available'); },
+                        send: function(channel, data) {
+                            if (channel === 'music-remote-command' && _musicBridge && _musicBridge.sendMusicRemoteCommand) {
+                                _musicBridge.sendMusicRemoteCommand(data);
+                            }
+                        },
                     };
                     
-                    ${oldScript.textContent}
-                })(window.document);`;
+                    ${userCode}
+                })(window.document, window);`;
+    }
+
+    /**
+     * 处理内联 & 外部 script 标签，注入 Shadow DOM 安全沙箱
+     *
+     * 内联脚本：直接包裹在沙箱 IIFE 中执行。
+     * 外部脚本（src）：
+     *   - 本地/同源 JS：通过 fetch 获取代码内容，然后沙箱包裹执行
+     *   - CDN/跨域 JS（如第三方库）：保持原样加载（无法 fetch 跨域代码）
+     *
+     * 这使得 AI 可以在 widget 文件夹中创建多个 JS 文件，
+     * HTML 通过 <script src="app.js"> 引用，所有 JS 都在沙箱内执行。
+     *
+     * @param {object} widgetData
+     */
+    function processInlineScripts(widgetData) {
+        const scriptElements = widgetData.contentContainer.querySelectorAll('script');
+        const widgetId = widgetData.element.dataset.widgetId;
+
+        scriptElements.forEach(oldScript => {
+            if (oldScript.src) {
+                // 外部脚本：判断是否为本地/同源
+                const scriptUrl = oldScript.src;
+                const isLocalOrSameOrigin = _isLocalScript(scriptUrl);
+
+                if (isLocalOrSameOrigin) {
+                    // 本地/同源脚本：fetch 代码内容，沙箱包裹执行
+                    // 先移除原 script 标签（防止浏览器自动执行）
+                    const placeholder = document.createComment(`[VCPdesktop] Loading external script: ${scriptUrl}`);
+                    oldScript.replaceWith(placeholder);
+
+                    fetch(scriptUrl)
+                        .then(response => {
+                            if (!response.ok) {
+                                throw new Error(`HTTP ${response.status}: ${scriptUrl}`);
+                            }
+                            return response.text();
+                        })
+                        .then(code => {
+                            const newScript = document.createElement('script');
+                            newScript.textContent = buildSandboxCode(widgetId, code);
+                            placeholder.parentNode.insertBefore(newScript, placeholder.nextSibling);
+                            console.log(`[Desktop] External script loaded & sandboxed: ${scriptUrl}`);
+                        })
+                        .catch(err => {
+                            console.warn(`[Desktop] Failed to fetch external script: ${scriptUrl}`, err.message);
+                            // 回退：直接以原始方式加载（不做沙箱包裹）
+                            const fallbackScript = document.createElement('script');
+                            fallbackScript.src = scriptUrl;
+                            placeholder.parentNode.insertBefore(fallbackScript, placeholder.nextSibling);
+                        });
+                } else {
+                    // 跨域/CDN 脚本：直接透传加载（如 Chart.js、Three.js 等第三方库）
+                    const newScript = document.createElement('script');
+                    newScript.src = oldScript.src;
+                    if (oldScript.type) newScript.type = oldScript.type;
+                    if (oldScript.crossOrigin) newScript.crossOrigin = oldScript.crossOrigin;
+                    oldScript.replaceWith(newScript);
+                    console.log(`[Desktop] CDN/external script passthrough: ${scriptUrl}`);
+                }
+            } else {
+                // 内联脚本：沙箱包裹
+                const newScript = document.createElement('script');
+                newScript.textContent = buildSandboxCode(widgetId, oldScript.textContent);
+                oldScript.replaceWith(newScript);
             }
-            oldScript.replaceWith(newScript);
         });
+    }
+
+    /**
+     * 判断 script src 是否为本地/同源脚本
+     * 本地脚本：file:// 协议、相对路径、同源 http(s)
+     * CDN/跨域：不同域名的 http(s) URL
+     * @param {string} url - script 的 src 属性值
+     * @returns {boolean}
+     */
+    function _isLocalScript(url) {
+        try {
+            // 相对路径（不以协议开头）总是视为本地
+            if (!url.includes('://')) return true;
+
+            const scriptUrl = new URL(url);
+
+            // file:// 协议始终视为本地
+            if (scriptUrl.protocol === 'file:') return true;
+
+            // 同源检查
+            if (window.location.protocol === 'file:') {
+                // desktop.html 自身通过 file:// 加载，所有 http(s) 视为跨域
+                return false;
+            }
+
+            return scriptUrl.origin === window.location.origin;
+        } catch (e) {
+            // URL 解析失败，保守地视为本地
+            return true;
+        }
     }
 
     // ============================================================
