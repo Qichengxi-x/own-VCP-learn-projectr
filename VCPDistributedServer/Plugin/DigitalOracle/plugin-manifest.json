@@ -1,0 +1,33 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "DigitalOracle",
+  "version": "1.0.0",
+  "displayName": "Digital Oracle 市场数据插件",
+  "description": "基于市场交易数据的宏观信号引擎。接入 CNN Fear & Greed、CME FedWatch、FRED、CFTC 持仓、国债收益率、预测市场等权威金融数据源。所有数据均来自真金白银的市场交易价格，而非观点或预测。",
+  "author": "ENNY / digital-oracle",
+  "pluginType": "synchronous",
+  "entryPoint": {
+    "type": "python",
+    "command": "python digital_oracle_plugin.py"
+  },
+  "communication": {
+    "protocol": "stdio",
+    "timeout": 30000
+  },
+  "configSchema": {
+    "DIGITAL_ORACLE_PATH": {
+      "type": "string",
+      "description": "digital-oracle Python 项目的绝对路径，插件通过 sys.path 导入该包。",
+      "default": "E:\\vcp\\digital-oracle"
+    },
+    "FRED_API_KEY": {
+      "type": "string",
+      "description": "FRED API Key（免费申请 https://fredaccount.stlouisfed.org/apikeys）。用于 fred_series 和 fred_search 指令。",
+      "default": ""
+    }
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "fear_greed",
+        "description": "获取 CNN Fear & Greed Index（恐惧贪婪指数）。这是一个由 7 个市场价格信号合成的情绪指标（股票价格动量、强度、VIX、Put/Call 比率、垃圾债需求、波动率、避险需求），不是观点聚合。\n返回值:\n- score: 0-100 (0=极度恐惧, 100=极度贪婪)\n- rating: \"Extreme Fear\" | \"Fear\" | \"Neutral\" | \"Greed\" | \"Extreme Greed\"\n- timestamp: ISO 时间戳\n- previous_close / one_week_ago / one_month_ago / one_year_ago: 历史对比值\n参数:\n- 无必需参数\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」DigitalOracle

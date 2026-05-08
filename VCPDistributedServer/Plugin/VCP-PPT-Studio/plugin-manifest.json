@@ -1,0 +1,45 @@
+{
+  "manifestVersion": "1.0.0",
+  "name": "VCP-PPT-Studio",
+  "version": "1.0.0",
+  "displayName": "VCP PPT Studio",
+  "description": "集成 PPT Master 引擎，实现 AI 驱动的原生可编辑 PPT 生成。",
+  "author": "ENNY",
+  "pluginType": "synchronous",
+  "entryPoint": {
+    "type": "nodejs",
+    "command": "node index.js"
+  },
+  "communication": {
+    "protocol": "stdio",
+    "timeout": 60000
+  },
+  "permissions": [
+    "file:read",
+    "file:write",
+    "shell:execute"
+  ],
+  "configSchema": {
+    "PPT_MASTER_PATH": {
+      "type": "string",
+      "description": "PPT Master 的安装根目录",
+      "default": "E:\\vcp\\ppt-master"
+    }
+  },
+  "capabilities": {
+    "invocationCommands": [
+      {
+        "commandIdentifier": "InitProject",
+        "description": "初始化一个新的 PPT 项目目录结构。"
+      },
+      {
+        "commandIdentifier": "SaveSVG",
+        "description": "将 SVG 代码保存到指定项目的 svg_output 目录下。"
+      },
+      {
+        "commandIdentifier": "Compile",
+        "description": "调用 Python 脚本将 SVG 编译为 PPTX 文件。"
+      }
+    ]
+  }
+}
