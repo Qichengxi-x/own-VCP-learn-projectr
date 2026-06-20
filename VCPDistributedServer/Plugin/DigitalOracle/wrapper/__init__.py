@@ -1,1 +1,0 @@
-"""Digital Oracle VCP plugin wrapper."""
